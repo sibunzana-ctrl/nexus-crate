@@ -11,6 +11,17 @@ pub const REFRESH_LABELS: [&str; 5] = ["0.5 s", "1 s", "2 s", "3 s", "5 s"];
 /// Panel text size in px; 0 = Auto (the size COSMIC picks for the panel).
 pub const SIZE_PX: [u16; 5] = [0, 12, 14, 16, 18];
 pub const SIZE_LABELS: [&str; 5] = ["Auto", "Small", "Medium", "Large", "Extra large"];
+pub const ICON_MODE_LABELS: [&str; 3] = ["Show", "Hide (text labels)", "Off (numbers only)"];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IconMode {
+    /// Icon before each value.
+    Show = 0,
+    /// Short text labels (CPU, RAM, FAN...) instead of icons.
+    Labels = 1,
+    /// Values only, separated by "·".
+    Off = 2,
+}
 
 #[derive(Debug, Clone, CosmicConfigEntry, PartialEq, Eq, Deserialize, Serialize)]
 #[version = 1]
@@ -29,6 +40,8 @@ pub struct AppletConfig {
     pub refresh_ms: u32,
     /// Index into SIZE_PX.
     pub size: u8,
+    /// IconMode as a number: 0 show, 1 text labels, 2 off.
+    pub icons: u8,
     /// Empty: every physical interface. Otherwise one interface by name.
     pub net_iface: String,
 }
@@ -48,6 +61,7 @@ impl Default for AppletConfig {
             show_battery: false,
             refresh_ms: 1000,
             size: 0,
+            icons: 0,
             net_iface: String::new(),
         }
     }
@@ -62,6 +76,14 @@ impl AppletConfig {
 
     pub fn size_index(&self) -> u8 {
         if usize::from(self.size) < SIZE_PX.len() { self.size } else { 0 }
+    }
+
+    pub fn icon_mode(&self) -> IconMode {
+        match self.icons {
+            1 => IconMode::Labels,
+            2 => IconMode::Off,
+            _ => IconMode::Show,
+        }
     }
 
     /// None means Auto.
