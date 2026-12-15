@@ -537,9 +537,12 @@ impl cosmic::Application for NexusApplet {
         let iface = if self.config.net_iface.is_empty() { "all physical".to_owned() } else { self.config.net_iface.clone() };
         c.push(self.value_row(
             format!("Network ({iface})"),
-            r.net.map_or("…".into(), |n| sensors::fmt_pair(n, "↓", "↑")),
+            r.net.map_or("…".into(), |n| format!("↓ {}   ↑ {}", sensors::fmt_rate(n.down), sensors::fmt_rate(n.up))),
         ));
-        c.push(self.value_row("Disk", r.disk.map_or("…".into(), |d| sensors::fmt_pair(d, "R", "W"))));
+        c.push(self.value_row(
+            "Disk",
+            r.disk.map_or("…".into(), |d| format!("read {} · write {}", sensors::fmt_rate(d.down), sensors::fmt_rate(d.up))),
+        ));
 
         if !self.hw.fans.is_empty() || r.profile.is_some() {
             c.push(sep());
