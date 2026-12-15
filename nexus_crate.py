@@ -29,7 +29,7 @@ gi.require_version("Adw", "1")
 from gi.repository import Adw, Gdk, Gio, GLib, Gtk  # noqa: E402
 
 APP_ID = "io.github.sibunzana_ctrl.NexusCrate"
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 HELPER = "/usr/local/libexec/nexus-crate/nexus-crate-helper"
 PKEXEC = "/usr/bin/pkexec"
 STATE_FILE = "/etc/nexus-crate/state.json"
