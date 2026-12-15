@@ -488,6 +488,12 @@ pub fn fmt_pair(rate: Rate, down: &str, up: &str) -> String {
     format!("{down}{} {up}{} {unit:>4}", fixed4(rate.down / div), fixed4(rate.up / div))
 }
 
+/// A single rate for the popup, where width doesn't matter: "227 B/s", "73.7 kB/s".
+pub fn fmt_rate(bytes_per_s: f64) -> String {
+    let (v, unit) = rate_unit(bytes_per_s);
+    if unit == "B/s" || v >= 99.95 { format!("{v:.0} {unit}") } else { format!("{v:.1} {unit}") }
+}
+
 /// Same width as `fmt_pair`, before the first rate is known.
 pub fn placeholder_pair(down: &str, up: &str) -> String {
     format!("{down}{:>4} {up}{:>4} {:>4}", "--", "--", "B/s")
@@ -591,6 +597,14 @@ mod tests {
         assert_eq!(small.chars().count(), fmt_pair(r, "↓", "↑").chars().count());
         assert_eq!(rate_unit(999_600.0).1, "MB/s");
         assert_eq!(placeholder_pair("↓", "↑").chars().count(), small.chars().count());
+    }
+
+    #[test]
+    fn popup_rates() {
+        assert_eq!(fmt_rate(227.0), "227 B/s");
+        assert_eq!(fmt_rate(73_700.0), "73.7 kB/s");
+        assert_eq!(fmt_rate(512_000.0), "512 kB/s");
+        assert_eq!(fmt_rate(0.0), "0 B/s");
     }
 
     #[test]
