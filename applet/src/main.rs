@@ -30,12 +30,14 @@ fn dump() {
     println!("cpu_percent  {:?}", r.cpu_percent.map(|v| (v * 10.0).round() / 10.0));
     println!("cpu_temp     {:?}", r.cpu_temp);
     println!("ram          {:?}", r.ram.map(|(u, t)| format!("{} / {}", fmt_bytes(u), fmt_bytes(t))));
-    println!("net          {:?}", r.net.map(|n| fmt_pair(n, "↓", "↑")));
+    // Figure spaces (the panel's digit-wide padding) print as plain spaces here.
+    let plain = |s: String| s.replace('\u{2007}', " ");
+    println!("net          {:?}", r.net.map(|n| plain(fmt_pair(n, "↓", "↑"))));
     println!(
         "interfaces   {:?}",
         s.interfaces.iter().map(|i| format!("{}{}", i.name, if i.physical { "" } else { " (virtual)" })).collect::<Vec<_>>()
     );
-    println!("disk         {:?}", r.disk.map(|d| fmt_pair(d, "R", "W")));
+    println!("disk         {:?}", r.disk.map(|d| plain(fmt_pair(d, "R", "W"))));
     println!("fans         {:?}", r.fans);
     println!("profile      {:?}", r.profile);
     println!("battery      {:?}", r.battery);
