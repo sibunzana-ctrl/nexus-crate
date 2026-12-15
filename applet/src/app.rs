@@ -13,10 +13,10 @@ use cosmic::cosmic_config::{self, CosmicConfigEntry};
 use cosmic::cosmic_theme::Spacing;
 use cosmic::iced::platform_specific::shell::wayland::commands::popup::destroy_popup;
 use cosmic::iced::widget::{Column, Row, column, row};
-use cosmic::iced::{Alignment, Length, Rectangle, Subscription, window};
+use cosmic::iced::{Alignment, Border, Color, Length, Rectangle, Subscription, window};
 use cosmic::widget::dropdown::popup_dropdown;
 use cosmic::widget::rectangle_tracker::{RectangleTracker, RectangleUpdate, rectangle_tracker_subscription};
-use cosmic::widget::{Id, autosize, button, divider, icon, text, toggler};
+use cosmic::widget::{Id, autosize, button, container, divider, icon, scrollable, text, toggler};
 use cosmic::{Element, surface, theme};
 
 use crate::config::{AppletConfig, REFRESH_CHOICES_MS, REFRESH_LABELS, SIZE_LABELS, SIZE_PX};
@@ -26,6 +26,9 @@ const APP_ID: &str = "io.github.sibunzana_ctrl.NexusCrate.Applet";
 const NEXUS_CRATE: &str = "/usr/local/bin/nexus-crate";
 /// nvidia-smi is never run more often than this, whatever the refresh rate.
 const NVIDIA_MIN_INTERVAL: Duration = Duration::from_secs(3);
+/// Tallest a popup view gets before it scrolls: fits a 768-pixel-high screen
+/// with the panel, the Sensors/Settings switch and "Open Nexus Crate".
+const POPUP_SCROLL_MAX: f32 = 560.0;
 
 static AUTOSIZE_ID: LazyLock<Id> = LazyLock::new(|| Id::new("nexus-autosize"));
 
@@ -61,6 +64,12 @@ pub enum Item {
     Battery,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tab {
+    Sensors,
+    Settings,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Gpu {
     /// No NVIDIA GPU in this machine.
@@ -83,7 +92,7 @@ pub enum Message {
     Refresh(usize),
     Size(usize),
     Interface(usize),
-    ToggleSettings,
+    ShowTab(Tab),
     OpenNexusCrate,
     Token(TokenUpdate),
 }
@@ -104,7 +113,7 @@ pub struct NexusApplet {
     nvidia: Option<NvidiaStats>,
     smi_busy: bool,
     smi_last: Option<Instant>,
-    show_settings: bool,
+    tab: Tab,
     /// Dropdown labels and the interface each one selects ("" = all physical).
     iface_labels: Vec<String>,
     iface_values: Vec<String>,
@@ -312,6 +321,132 @@ impl NexusApplet {
         )
         .into()
     }
+
+    fn sensors_view(&self) -> Element<'_, Message> {
+        let Spacing { space_xxs, space_s, .. } = theme::active().cosmic().spacing;
+        let sep = || -> Element<'_, Message> {
+            padded_control(divider::horizontal::default()).padding([space_xxs, space_s]).into()
+        };
+        let r = &self.readings;
+        let mut c: Vec<Element<'_, Message>> = Vec::new();
+
+        c.push(self.heading("System"));
+        c.push(self.value_row("CPU usage", r.cpu_percent.map_or("…".into(), |p| format!("{p:.0}%"))));
+        if self.hw.has_cpu_temp() {
+            c.push(self.value_row("CPU temperature", r.cpu_temp.map_or("…".into(), |t| format!("{t:.0} °C"))));
+        }
+        if let Some((used, total)) = r.ram {
+            c.push(self.value_row(
+                "Memory",
+                format!("{} / {} ({:.0}%)", sensors::fmt_bytes(used), sensors::fmt_bytes(total), used as f64 / total.max(1) as f64 * 100.0),
+            ));
+        }
+        let iface = if self.config.net_iface.is_empty() { "all physical".to_owned() } else { self.config.net_iface.clone() };
+        c.push(self.value_row(
+            format!("Network ({iface})"),
+            r.net.map_or("…".into(), |n| format!("↓ {}   ↑ {}", sensors::fmt_rate(n.down), sensors::fmt_rate(n.up))),
+        ));
+        c.push(self.value_row(
+            "Disk",
+            r.disk.map_or("…".into(), |d| format!("read {} · write {}", sensors::fmt_rate(d.down), sensors::fmt_rate(d.up))),
+        ));
+
+        if !self.hw.fans.is_empty() || r.profile.is_some() {
+            c.push(sep());
+            c.push(self.heading("Cooling"));
+            for (label, rpm) in &r.fans {
+                c.push(self.value_row(label.clone(), rpm.map_or("unavailable".into(), |v| format!("{v} RPM"))));
+            }
+            if let Some(p) = &r.profile {
+                c.push(self.value_row("Fan profile", sensors::profile_label(p)));
+            }
+        }
+
+        if self.hw.has_nvidia() {
+            c.push(sep());
+            c.push(self.heading("NVIDIA GPU"));
+            match (&self.gpu, &self.nvidia) {
+                (Gpu::Asleep(s), _) => c.push(self.value_row("Status", format!("Asleep ({s})"))),
+                (_, _) if !self.hw.has_nvidia_smi => c.push(self.value_row("Status", "Awake (no nvidia-smi)")),
+                (_, None) => c.push(self.value_row("Status", "Awake, reading…")),
+                (_, Some(n)) => {
+                    c.push(self.value_row("Temperature", n.temp.map_or("n/a".into(), |t| format!("{t} °C"))));
+                    c.push(self.value_row("Power", n.watts.map_or("n/a".into(), |w| format!("{w:.1} W"))));
+                    c.push(self.value_row("Load", n.load.map_or("n/a".into(), |l| format!("{l}%"))));
+                }
+            }
+            if let Gpu::Asleep(_) = self.gpu {
+                c.push(padded_control(text::caption("Not polled while asleep, so it stays asleep.")).into());
+            }
+        }
+
+        if let Some(b) = &r.battery {
+            c.push(sep());
+            c.push(self.heading("Battery"));
+            c.push(self.value_row("Charge", format!("{}% · {}", b.percent, b.status)));
+            c.push(self.value_row(
+                "Charge limit",
+                match b.limit {
+                    Some(l) if l < 100 => format!("{l}%"),
+                    Some(_) => "Off (100%)".into(),
+                    None => "not supported".into(),
+                },
+            ));
+        }
+        Column::with_children(c).into()
+    }
+
+    fn dropdown_row<'a>(&self, label: &'a str, dropdown: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
+        padded_control(row![text::body(label).width(Length::Fill), dropdown.into()].spacing(12).align_y(Alignment::Center)).into()
+    }
+
+    fn settings_view(&self) -> Element<'_, Message> {
+        let Spacing { space_xxs, space_s, .. } = theme::active().cosmic().spacing;
+        let k = &self.config;
+        let parent = self.popup.unwrap_or(window::Id::NONE);
+        let mut c: Vec<Element<'_, Message>> = Vec::new();
+
+        // The three choices first, then the item switches.
+        c.push(self.dropdown_row(
+            "Size",
+            popup_dropdown(&SIZE_LABELS[..], Some(usize::from(k.size_index())), Message::Size, parent, Message::Surface, |m| m),
+        ));
+        let refresh_idx = REFRESH_CHOICES_MS.iter().position(|&m| m == k.refresh_ms());
+        c.push(self.dropdown_row(
+            "Refresh every",
+            popup_dropdown(&REFRESH_LABELS[..], refresh_idx, Message::Refresh, parent, Message::Surface, |m| m),
+        ));
+        let iface_idx = self.iface_values.iter().position(|v| *v == k.net_iface);
+        c.push(self.dropdown_row(
+            "Network interface",
+            popup_dropdown(&self.iface_labels[..], iface_idx, Message::Interface, parent, Message::Surface, |m| m),
+        ));
+        c.push(padded_control(text::caption("NVIDIA is read at most every 3 s, and only while it is awake.")).into());
+
+        c.push(padded_control(divider::horizontal::default()).padding([space_xxs, space_s]).into());
+        c.push(self.heading("Show in panel"));
+        c.push(self.toggle("CPU usage", k.show_cpu, Item::Cpu));
+        if self.hw.has_cpu_temp() {
+            c.push(self.toggle("CPU temperature", k.show_temp, Item::Temp));
+        }
+        c.push(self.toggle("Memory", k.show_ram, Item::Ram));
+        c.push(self.toggle("Network", k.show_net, Item::Net));
+        c.push(self.toggle("Disk read/write", k.show_disk, Item::Disk));
+        if self.hw.cpu_fan().is_some() {
+            c.push(self.toggle("CPU fan", k.show_fan, Item::Fan));
+        }
+        if self.hw.gpu_fan().is_some() {
+            c.push(self.toggle("GPU fan", k.show_gpu_fan, Item::GpuFan));
+        }
+        c.push(self.toggle("Fan profile", k.show_profile, Item::Profile));
+        if self.hw.has_nvidia() {
+            c.push(self.toggle("GPU temperature", k.show_gpu, Item::Gpu));
+        }
+        if self.hw.has_battery() {
+            c.push(self.toggle("Battery", k.show_battery, Item::Battery));
+        }
+        Column::with_children(c).into()
+    }
 }
 
 fn pct(v: Option<f64>) -> String {
@@ -354,7 +489,7 @@ impl cosmic::Application for NexusApplet {
             nvidia: None,
             smi_busy: false,
             smi_last: None,
-            show_settings: false,
+            tab: Tab::Sensors,
             iface_labels: Vec::new(),
             iface_values: Vec::new(),
         };
@@ -380,7 +515,7 @@ impl cosmic::Application for NexusApplet {
                     return destroy_popup(p);
                 }
                 self.popup_open = true;
-                self.show_settings = false;
+                self.tab = Tab::Sensors;
                 // Fresh NVIDIA numbers, not ones left from minutes ago.
                 self.nvidia = None;
                 self.smi_last = None;
@@ -455,7 +590,7 @@ impl cosmic::Application for NexusApplet {
                     self.sampler.reset_net();
                 }
             }
-            Message::ToggleSettings => self.show_settings = !self.show_settings,
+            Message::ShowTab(t) => self.tab = t,
             Message::OpenNexusCrate => {
                 let close = self.popup.take().map(destroy_popup);
                 self.popup_open = false;
@@ -516,151 +651,47 @@ impl cosmic::Application for NexusApplet {
     }
 
     fn view_window(&self, _id: window::Id) -> Element<'_, Message> {
-        let Spacing { space_xxs, space_s, .. } = theme::active().cosmic().spacing;
-        let sep = || -> Element<'_, Message> {
-            padded_control(divider::horizontal::default()).padding([space_xxs, space_s]).into()
+        let Spacing { space_xxs, space_xs, space_s, .. } = theme::active().cosmic().spacing;
+
+        // Sensors | Settings switch, always at the top.
+        let tab = |label: &'static str, t: Tab| -> Element<'_, Message> {
+            let b = if self.tab == t { button::suggested(label) } else { button::text(label) };
+            b.width(Length::Fill).on_press(Message::ShowTab(t)).into()
         };
-        let r = &self.readings;
-        let mut c: Vec<Element<'_, Message>> = Vec::new();
+        let tabs = row![tab("Sensors", Tab::Sensors), tab("Settings", Tab::Settings)]
+            .spacing(space_xs)
+            .padding([space_xxs, space_s]);
 
-        c.push(self.heading("System"));
-        c.push(self.value_row("CPU usage", r.cpu_percent.map_or("…".into(), |p| format!("{p:.0}%"))));
-        if self.hw.has_cpu_temp() {
-            c.push(self.value_row("CPU temperature", r.cpu_temp.map_or("…".into(), |t| format!("{t:.0} °C"))));
-        }
-        if let Some((used, total)) = r.ram {
-            c.push(self.value_row(
-                "Memory",
-                format!("{} / {} ({:.0}%)", sensors::fmt_bytes(used), sensors::fmt_bytes(total), used as f64 / total.max(1) as f64 * 100.0),
-            ));
-        }
-        let iface = if self.config.net_iface.is_empty() { "all physical".to_owned() } else { self.config.net_iface.clone() };
-        c.push(self.value_row(
-            format!("Network ({iface})"),
-            r.net.map_or("…".into(), |n| format!("↓ {}   ↑ {}", sensors::fmt_rate(n.down), sensors::fmt_rate(n.up))),
-        ));
-        c.push(self.value_row(
-            "Disk",
-            r.disk.map_or("…".into(), |d| format!("read {} · write {}", sensors::fmt_rate(d.down), sensors::fmt_rate(d.up))),
-        ));
+        let body = match self.tab {
+            Tab::Sensors => self.sensors_view(),
+            Tab::Settings => self.settings_view(),
+        };
+        // Never taller than a small screen: the view scrolls instead.
+        let scroll = container(scrollable::vertical(body).width(Length::Fill)).max_height(POPUP_SCROLL_MAX);
 
-        if !self.hw.fans.is_empty() || r.profile.is_some() {
-            c.push(sep());
-            c.push(self.heading("Cooling"));
-            for (label, rpm) in &r.fans {
-                c.push(self.value_row(label.clone(), rpm.map_or("unavailable".into(), |v| format!("{v} RPM"))));
-            }
-            if let Some(p) = &r.profile {
-                c.push(self.value_row("Fan profile", sensors::profile_label(p)));
-            }
+        let mut content = column![tabs, scroll].padding([space_xxs, 0]);
+        if self.tab == Tab::Sensors && Path::new(NEXUS_CRATE).exists() {
+            content = content
+                .push(padded_control(divider::horizontal::default()).padding([space_xxs, space_s]))
+                .push(menu_button(text::body("Open Nexus Crate").width(Length::Fill)).on_press(Message::OpenNexusCrate));
         }
 
-        if self.hw.has_nvidia() {
-            c.push(sep());
-            c.push(self.heading("NVIDIA GPU"));
-            match (&self.gpu, &self.nvidia) {
-                (Gpu::Asleep(s), _) => c.push(self.value_row("Status", format!("Asleep ({s})"))),
-                (_, _) if !self.hw.has_nvidia_smi => c.push(self.value_row("Status", "Awake (no nvidia-smi)")),
-                (_, None) => c.push(self.value_row("Status", "Awake, reading…")),
-                (_, Some(n)) => {
-                    c.push(self.value_row("Temperature", n.temp.map_or("n/a".into(), |t| format!("{t} °C"))));
-                    c.push(self.value_row("Power", n.watts.map_or("n/a".into(), |w| format!("{w:.1} W"))));
-                    c.push(self.value_row("Load", n.load.map_or("n/a".into(), |l| format!("{l}%"))));
-                }
+        // A solid layer: the panel's popup follows a translucent theme, which
+        // made the text hard to read over busy windows.
+        let solid = container(content).class(cosmic::theme::Container::custom(|t: &cosmic::Theme| {
+            let c = t.cosmic();
+            let bg = c.background(false);
+            let mut base: Color = bg.base.into();
+            base.a = 1.0;
+            container::Style {
+                text_color: Some(bg.on.into()),
+                icon_color: Some(bg.on.into()),
+                background: Some(base.into()),
+                border: Border { radius: c.corner_radii.radius_m.into(), ..Default::default() },
+                ..Default::default()
             }
-            if let Gpu::Asleep(_) = self.gpu {
-                c.push(padded_control(text::caption("Not polled while asleep, so it stays asleep.")).into());
-            }
-        }
-
-        if let Some(b) = &r.battery {
-            c.push(sep());
-            c.push(self.heading("Battery"));
-            c.push(self.value_row("Charge", format!("{}% · {}", b.percent, b.status)));
-            c.push(self.value_row(
-                "Charge limit",
-                match b.limit {
-                    Some(l) if l < 100 => format!("{l}%"),
-                    Some(_) => "Off (100%)".into(),
-                    None => "not supported".into(),
-                },
-            ));
-        }
-
-        c.push(sep());
-        let arrow = if self.show_settings { "go-up-symbolic" } else { "go-down-symbolic" };
-        c.push(
-            menu_button(
-                row![text::body("Panel items, size and refresh").width(Length::Fill), icon::from_name(arrow).size(16).symbolic(true)]
-                    .align_y(Alignment::Center),
-            )
-            .on_press(Message::ToggleSettings)
-            .into(),
-        );
-        if self.show_settings {
-            let k = &self.config;
-            c.push(self.toggle("CPU usage", k.show_cpu, Item::Cpu));
-            if self.hw.has_cpu_temp() {
-                c.push(self.toggle("CPU temperature", k.show_temp, Item::Temp));
-            }
-            c.push(self.toggle("Memory", k.show_ram, Item::Ram));
-            c.push(self.toggle("Network", k.show_net, Item::Net));
-            c.push(self.toggle("Disk read/write", k.show_disk, Item::Disk));
-            if self.hw.cpu_fan().is_some() {
-                c.push(self.toggle("CPU fan", k.show_fan, Item::Fan));
-            }
-            if self.hw.gpu_fan().is_some() {
-                c.push(self.toggle("GPU fan", k.show_gpu_fan, Item::GpuFan));
-            }
-            c.push(self.toggle("Fan profile", k.show_profile, Item::Profile));
-            if self.hw.has_nvidia() {
-                c.push(self.toggle("GPU temperature", k.show_gpu, Item::Gpu));
-            }
-            if r.battery.is_some() || self.hw.has_battery() {
-                c.push(self.toggle("Battery", k.show_battery, Item::Battery));
-            }
-            let parent = self.popup.unwrap_or(window::Id::NONE);
-            let refresh_idx = REFRESH_CHOICES_MS.iter().position(|&m| m == k.refresh_ms());
-            c.push(
-                padded_control(
-                    row![
-                        text::body("Refresh every").width(Length::Fill),
-                        popup_dropdown(&REFRESH_LABELS[..], refresh_idx, Message::Refresh, parent, Message::Surface, |m| m),
-                    ]
-                    .align_y(Alignment::Center),
-                )
-                .into(),
-            );
-            c.push(
-                padded_control(
-                    row![
-                        text::body("Size").width(Length::Fill),
-                        popup_dropdown(&SIZE_LABELS[..], Some(usize::from(k.size_index())), Message::Size, parent, Message::Surface, |m| m),
-                    ]
-                    .align_y(Alignment::Center),
-                )
-                .into(),
-            );
-            let iface_idx = self.iface_values.iter().position(|v| *v == k.net_iface);
-            c.push(
-                padded_control(
-                    row![
-                        text::body("Network interface").width(Length::Fill),
-                        popup_dropdown(&self.iface_labels[..], iface_idx, Message::Interface, parent, Message::Surface, |m| m),
-                    ]
-                    .align_y(Alignment::Center),
-                )
-                .into(),
-            );
-            c.push(padded_control(text::caption("NVIDIA is read at most every 3 s, and only while it is awake.")).into());
-        }
-
-        if Path::new(NEXUS_CRATE).exists() {
-            c.push(sep());
-            c.push(menu_button(text::body("Open Nexus Crate").width(Length::Fill)).on_press(Message::OpenNexusCrate).into());
-        }
-
-        self.core.applet.popup_container(column(c).padding([8, 0])).into()
+        }));
+        self.core.applet.popup_container(solid).into()
     }
 
     fn style(&self) -> Option<cosmic::iced::theme::Style> {

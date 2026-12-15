@@ -454,29 +454,33 @@ pub async fn nvidia_smi() -> Option<NvidiaStats> {
 
 // ---------------------------------------------------------- formatting ---
 
-/// Splits a byte rate into a number and a unit (SI: 1 kB = 1000 B).
+/// Splits a byte rate into a number and a unit (SI: 1 kB = 1000 B). Moves
+/// up a unit before the number would print as 1000.
 pub fn rate_unit(bytes_per_s: f64) -> (f64, &'static str) {
     const UNITS: [&str; 4] = ["B/s", "kB/s", "MB/s", "GB/s"];
     let mut v = bytes_per_s.max(0.0);
     let mut i = 0;
-    while v >= 999.5 && i < UNITS.len() - 1 {
+    while i < UNITS.len() - 1 && v >= if i == 0 { 999.5 } else { 999.95 } {
         v /= 1000.0;
         i += 1;
     }
     (v, UNITS[i])
 }
 
-/// A number that is always 4 characters wide: "0.8", "12.5", " 512".
-pub fn fixed4(v: f64) -> String {
-    if v < 99.95 {
-        format!("{v:>4.1}")
-    } else {
-        format!("{v:>4.0}")
-    }
+/// Plain bytes have no decimals ("95 B/s"); kB/s and up have one ("4.2 MB/s").
+fn number(v: f64, unit: &str, width: usize) -> String {
+    if unit == "B/s" { format!("{v:>width$.0}") } else { format!("{v:>width$.1}") }
 }
 
-/// "↓ 4.2 ↑ 0.8 MB/s": both numbers in the unit of the larger one, so the
-/// two can be compared at a glance. Fixed width for a steady panel.
+/// A single rate for the popup: "95 B/s", "73.7 kB/s", "512.0 kB/s".
+pub fn fmt_rate(bytes_per_s: f64) -> String {
+    let (v, unit) = rate_unit(bytes_per_s);
+    format!("{} {unit}", number(v, unit, 0))
+}
+
+/// "↓   4.2 ↑   0.8 MB/s" for the panel: both numbers in the unit of the larger
+/// one so they compare at a glance, and always the same width (5 characters
+/// per number, 4 for the unit) so the panel doesn't jump.
 pub fn fmt_pair(rate: Rate, down: &str, up: &str) -> String {
     let (_, unit) = rate_unit(rate.down.max(rate.up));
     let div = match unit {
@@ -485,18 +489,13 @@ pub fn fmt_pair(rate: Rate, down: &str, up: &str) -> String {
         "GB/s" => 1e9,
         _ => 1.0,
     };
-    format!("{down}{} {up}{} {unit:>4}", fixed4(rate.down / div), fixed4(rate.up / div))
-}
-
-/// A single rate for the popup, where width doesn't matter: "227 B/s", "73.7 kB/s".
-pub fn fmt_rate(bytes_per_s: f64) -> String {
-    let (v, unit) = rate_unit(bytes_per_s);
-    if unit == "B/s" || v >= 99.95 { format!("{v:.0} {unit}") } else { format!("{v:.1} {unit}") }
+    // Always a space after the label: "W 883.3", never "W883.3".
+    format!("{down} {} {up} {} {unit:>4}", number(rate.down / div, unit, 5), number(rate.up / div, unit, 5))
 }
 
 /// Same width as `fmt_pair`, before the first rate is known.
 pub fn placeholder_pair(down: &str, up: &str) -> String {
-    format!("{down}{:>4} {up}{:>4} {:>4}", "--", "--", "B/s")
+    format!("{down} {:>5} {up} {:>5} {:>4}", "--", "--", "B/s")
 }
 
 pub fn fmt_bytes(b: u64) -> String {
@@ -586,25 +585,29 @@ mod tests {
     }
 
     #[test]
-    fn fixed_width_rates() {
-        assert_eq!(fixed4(0.8), " 0.8");
-        assert_eq!(fixed4(12.5), "12.5");
-        assert_eq!(fixed4(512.0), " 512");
-        let r = Rate { down: 4_200_000.0, up: 800_000.0 };
-        assert_eq!(fmt_pair(r, "↓", "↑"), "↓ 4.2 ↑ 0.8 MB/s");
-        // Same width whatever the unit.
-        let small = fmt_pair(Rate { down: 120.0, up: 0.0 }, "↓", "↑");
-        assert_eq!(small.chars().count(), fmt_pair(r, "↓", "↑").chars().count());
-        assert_eq!(rate_unit(999_600.0).1, "MB/s");
-        assert_eq!(placeholder_pair("↓", "↑").chars().count(), small.chars().count());
-    }
-
-    #[test]
-    fn popup_rates() {
-        assert_eq!(fmt_rate(227.0), "227 B/s");
-        assert_eq!(fmt_rate(73_700.0), "73.7 kB/s");
-        assert_eq!(fmt_rate(512_000.0), "512 kB/s");
+    fn rates() {
+        // Popup: no decimals on plain bytes, one from kB/s up.
+        assert_eq!(fmt_rate(95.0), "95 B/s");
         assert_eq!(fmt_rate(0.0), "0 B/s");
+        assert_eq!(fmt_rate(999.0), "999 B/s");
+        assert_eq!(fmt_rate(999.6), "1.0 kB/s");
+        assert_eq!(fmt_rate(73_700.0), "73.7 kB/s");
+        assert_eq!(fmt_rate(512_000.0), "512.0 kB/s");
+        assert_eq!(fmt_rate(999_960.0), "1.0 MB/s");
+        assert_eq!(fmt_rate(4_200_000.0), "4.2 MB/s");
+        // Panel: same rules, fixed width.
+        let mb = fmt_pair(Rate { down: 4_200_000.0, up: 800_000.0 }, "↓", "↑");
+        assert_eq!(mb, "↓   4.2 ↑   0.8 MB/s");
+        let b = fmt_pair(Rate { down: 95.0, up: 0.0 }, "↓", "↑");
+        assert_eq!(b, "↓    95 ↑     0  B/s");
+        let big = fmt_pair(Rate { down: 512_000.0, up: 1_000.0 }, "↓", "↑");
+        assert_eq!(big, "↓ 512.0 ↑   1.0 kB/s");
+        let disk = fmt_pair(Rate { down: 0.0, up: 883_300.0 }, "R", "W");
+        assert_eq!(disk, "R   0.0 W 883.3 kB/s");
+        let w = mb.chars().count();
+        assert_eq!(b.chars().count(), w);
+        assert_eq!(big.chars().count(), w);
+        assert_eq!(placeholder_pair("↓", "↑").chars().count(), w);
     }
 
     #[test]
