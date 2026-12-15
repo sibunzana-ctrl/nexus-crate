@@ -1,0 +1,17 @@
+# Nexus Crate applet. Install it with ../install.sh, which calls `cargo build --release` itself.
+
+# Build the release binary
+build:
+    cargo build --release
+
+# Run the unit tests
+test:
+    cargo test --release
+
+# Print one set of sensor readings (never wakes the NVIDIA GPU)
+dump: build
+    ./target/release/nexus-crate-applet --dump
+
+# Restart the applet in the panel after reinstalling (the panel starts it again)
+restart:
+    -pkill -f ^/usr/local/bin/nexus-crate-applet
