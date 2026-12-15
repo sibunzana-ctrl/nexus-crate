@@ -13,7 +13,14 @@
 #   /usr/local/bin/nexus-crate                          launcher
 #   /usr/local/share/applications/io.github.sibunzana_ctrl.NexusCrate.desktop
 #   /usr/local/share/icons/hicolor/scalable/apps/io.github.sibunzana_ctrl.NexusCrate.svg
+# and, if Rust's cargo is available, the COSMIC panel applet:
+#   /usr/local/bin/nexus-crate-applet
+#   /usr/local/share/applications/io.github.sibunzana_ctrl.NexusCrate.Applet.desktop
 # polkit only reads actions from /usr/share/polkit-1/actions, so the policy goes there.
+#
+# The applet is built with cargo as the user who ran sudo, never as root. It is
+# skipped (and the rest still installs) when cargo is missing, the build fails,
+# or NEXUS_SKIP_APPLET=1 is set: sudo NEXUS_SKIP_APPLET=1 ./install.sh
 set -eu
 
 APP_ID=io.github.sibunzana_ctrl.NexusCrate
@@ -46,7 +53,40 @@ echo "Enabling the restore service (runs at boot and after resume)..."
 systemctl daemon-reload
 systemctl enable nexus-crate-restore.service
 
-command -v update-desktop-database >/dev/null && update-desktop-database -q /usr/local/share/applications || true
 command -v gtk-update-icon-cache  >/dev/null && gtk-update-icon-cache -q -t /usr/local/share/icons/hicolor || true
 
+# ---------------------------------------------------------- COSMIC applet ---
+APPLET=0
+install_applet() {
+    if [ "${NEXUS_SKIP_APPLET:-0}" = 1 ]; then
+        echo "Skipping the COSMIC applet (NEXUS_SKIP_APPLET=1)."
+        return 0
+    fi
+    BUILD_USER=${SUDO_USER:-}
+    if [ -z "$BUILD_USER" ] || [ "$BUILD_USER" = root ]; then
+        echo "Skipping the COSMIC applet: run install.sh with sudo from your own account to build it."
+        return 0
+    fi
+    # A login shell, so a rustup install in ~/.cargo/bin is found too.
+    if ! runuser -u "$BUILD_USER" -- sh -lc 'command -v cargo' >/dev/null 2>&1; then
+        echo "Skipping the COSMIC applet: cargo not found (sudo apt install cargo, then run install.sh again)."
+        return 0
+    fi
+    echo "Building the COSMIC applet as $BUILD_USER (the first build takes a few minutes)..."
+    if ! runuser -u "$BUILD_USER" -- sh -lc 'cd "$1" && cargo build --release --locked' sh "$SRC/applet"; then
+        echo "The applet build failed, so the applet was skipped. Nexus Crate itself is installed." >&2
+        return 0
+    fi
+    install -D -o root -g root -m 0755 "$SRC/applet/target/release/nexus-crate-applet" /usr/local/bin/nexus-crate-applet
+    install -D -o root -g root -m 0644 "$SRC/applet/data/$APP_ID.Applet.desktop" /usr/local/share/applications/$APP_ID.Applet.desktop
+    APPLET=1
+}
+install_applet
+
+command -v update-desktop-database >/dev/null && update-desktop-database -q /usr/local/share/applications || true
+
 echo "Done. Start \"Nexus Crate\" from your app launcher, or run: nexus-crate"
+if [ "$APPLET" = 1 ]; then
+    echo "Panel applet: COSMIC Settings > Desktop > Panel > Applets > Add applet > \"Nexus Crate Sensors\"."
+    echo "If it is already in your panel, run: pkill -f ^/usr/local/bin/nexus-crate-applet  (the panel starts the new one)."
+fi
