@@ -1,0 +1,335 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Nexus Crate - root helper
+# Copyright (C) 2026 Nexus Trading Systems
+#
+# This program is free software: you can redistribute it and/or modify it
+# under the terms of the GNU General Public License as published by the Free
+# Software Foundation, either version 3 of the License, or (at your option)
+# any later version. It is distributed WITHOUT ANY WARRANTY. See the LICENSE
+# file or <https://www.gnu.org/licenses/> for details.
+"""Root helper for Nexus Crate.
+
+It runs as root, either through pkexec (polkit action
+io.github.sibunzana_ctrl.NexusCrate.helper) or from
+nexus-crate-restore.service. It accepts only these commands, with exactly
+these values. Anything else is rejected with exit code 2 and nothing is
+touched:
+
+  fan              quiet | balanced | performance
+  charge           60 | 80 | 100
+  kbd-brightness   0 .. max_brightness (read from sysfs)
+  kbd-rgb          static|breathing|cycle|strobe  RRGGBB  slow|medium|fast
+  panel-od         0 | 1
+  gpu              integrated | hybrid | nvidia | compute
+  restore-on-boot  on | off
+  restore          (no arguments)
+
+Every successful change except gpu is saved to /etc/nexus-crate/state.json.
+"restore" re-applies that file. Writes go only to the fixed sysfs files named
+below, and are read back to confirm (kbd_rgb_mode is write-only in the kernel,
+so it cannot be read back). The only program run is system76-power, by
+absolute path, for "gpu".
+"""
+
+import fcntl
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+STATE_DIR = "/etc/nexus-crate"
+STATE_FILE = STATE_DIR + "/state.json"
+LOCK_FILE = "/run/nexus-crate.lock"
+
+PLATFORM_PROFILE = "/sys/firmware/acpi/platform_profile"
+PLATFORM_CHOICES = "/sys/firmware/acpi/platform_profile_choices"
+THERMAL_POLICY = "/sys/devices/platform/asus-nb-wmi/throttle_thermal_policy"
+POWER_SUPPLY = "/sys/class/power_supply"
+KBD_DIR = "/sys/class/leds/asus::kbd_backlight"
+PANEL_OD_PATHS = (
+    "/sys/class/firmware-attributes/asus-armoury/attributes/panel_overdrive/current_value",
+    "/sys/devices/platform/asus-nb-wmi/panel_od",
+)
+SYSTEM76_POWER = "/usr/bin/system76-power"
+
+FAN_MODES = ("quiet", "balanced", "performance")
+THERMAL_POLICY_VALUES = {"balanced": "0", "performance": "1", "quiet": "2"}
+CHARGE_LIMITS = ("60", "80", "100")
+RGB_MODES = {"static": 0, "breathing": 1, "cycle": 2, "strobe": 10}
+RGB_SPEEDS = {"slow": 0, "medium": 1, "fast": 2}
+GPU_MODES = ("integrated", "hybrid", "nvidia", "compute")
+COLOR_RE = re.compile(r"[0-9a-f]{6}")
+SMALL_INT_RE = re.compile(r"0|[1-9][0-9]?")  # no leading zeros, no sign
+
+
+class UsageError(Exception):
+    """Bad command or value: nothing was changed."""
+
+
+class ApplyError(Exception):
+    """The hardware refused the value or did not keep it."""
+
+
+# ---------------------------------------------------------------- sysfs ---
+
+def sysfs_read(path):
+    with open(path) as f:
+        return f.read().strip()
+
+
+def sysfs_write(path, value):
+    real = os.path.realpath(path)
+    if not real.startswith("/sys/"):
+        raise ApplyError(f"refusing to write outside /sys: {path}")
+    with open(real, "w") as f:
+        f.write(value)
+
+
+def write_verified(path, value, attempts=1):
+    """Write, then read back until the value shows (some drivers, like the
+    keyboard backlight, apply it from a work queue a moment later). Retry the
+    write itself up to `attempts` times, because firmware can lag after resume."""
+    got = None
+    for i in range(attempts):
+        if i:
+            time.sleep(1)
+        sysfs_write(path, value)
+        deadline = time.monotonic() + 1.5
+        while True:
+            got = sysfs_read(path)
+            if got == value:
+                return
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.05)
+    raise ApplyError(f"{path} reads back {got!r}, expected {value!r}")
+
+
+def battery_threshold_path():
+    try:
+        names = sorted(os.listdir(POWER_SUPPLY))
+    except OSError:
+        names = []
+    for name in names:
+        if re.fullmatch(r"BAT[0-9]", name):
+            path = f"{POWER_SUPPLY}/{name}/charge_control_end_threshold"
+            if os.path.exists(path):
+                return path
+    return None
+
+
+def panel_od_path():
+    for path in PANEL_OD_PATHS:
+        if os.path.exists(path):
+            return path
+    return None
+
+
+# ------------------------------------------------------------- controls ---
+# Each apply_* checks its value against the whitelist before touching
+# anything, then returns the value to store in state.json.
+
+def apply_fan(mode, attempts=1):
+    if mode not in FAN_MODES:
+        raise UsageError(f"fan: expected one of {', '.join(FAN_MODES)}")
+    if os.path.exists(PLATFORM_PROFILE):
+        if mode not in sysfs_read(PLATFORM_CHOICES).split():
+            raise ApplyError(f"fan: {mode} is not offered by this firmware")
+        write_verified(PLATFORM_PROFILE, mode, attempts)
+    elif os.path.exists(THERMAL_POLICY):
+        write_verified(THERMAL_POLICY, THERMAL_POLICY_VALUES[mode], attempts)
+    else:
+        raise ApplyError("fan: no fan profile control on this machine")
+    return mode
+
+
+def apply_charge(limit, attempts=1):
+    if limit not in CHARGE_LIMITS:
+        raise UsageError(f"charge: expected one of {', '.join(CHARGE_LIMITS)}")
+    path = battery_threshold_path()
+    if path is None:
+        raise ApplyError("charge: no charge_control_end_threshold on this machine")
+    write_verified(path, limit, attempts)
+    return int(limit)
+
+
+def apply_kbd_brightness(level, attempts=1):
+    if not SMALL_INT_RE.fullmatch(level):
+        raise UsageError("kbd-brightness: expected a whole number")
+    try:
+        maximum = int(sysfs_read(KBD_DIR + "/max_brightness"))
+    except (OSError, ValueError):
+        raise ApplyError("kbd-brightness: no keyboard backlight on this machine")
+    if not 0 <= int(level) <= maximum:
+        raise UsageError(f"kbd-brightness: expected 0..{maximum}")
+    write_verified(KBD_DIR + "/brightness", level, attempts)
+    return int(level)
+
+
+def apply_kbd_rgb(mode, color, speed):
+    if mode not in RGB_MODES:
+        raise UsageError(f"kbd-rgb: mode must be one of {', '.join(RGB_MODES)}")
+    if not COLOR_RE.fullmatch(color):
+        raise UsageError("kbd-rgb: colour must be 6 lowercase hex digits, e.g. ffffff")
+    if speed not in RGB_SPEEDS:
+        raise UsageError(f"kbd-rgb: speed must be one of {', '.join(RGB_SPEEDS)}")
+    path = KBD_DIR + "/kbd_rgb_mode"
+    if not os.path.exists(path):
+        raise ApplyError("kbd-rgb: this keyboard has no RGB control")
+    r, g, b = (int(color[i:i + 2], 16) for i in (0, 2, 4))
+    # Format: "cmd mode red green blue speed". cmd 1 means apply and save in firmware.
+    sysfs_write(path, f"1 {RGB_MODES[mode]} {r} {g} {b} {RGB_SPEEDS[speed]}")
+    return {"mode": mode, "color": color, "speed": speed}
+
+
+def apply_panel_od(value, attempts=1):
+    if value not in ("0", "1"):
+        raise UsageError("panel-od: expected 0 or 1")
+    path = panel_od_path()
+    if path is None:
+        raise ApplyError("panel-od: no panel overdrive control on this machine")
+    write_verified(path, value, attempts)
+    return int(value)
+
+
+def apply_gpu(mode):
+    if mode not in GPU_MODES:
+        raise UsageError(f"gpu: expected one of {', '.join(GPU_MODES)}")
+    if not os.access(SYSTEM76_POWER, os.X_OK):
+        raise ApplyError("gpu: system76-power is not installed")
+    env = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C.UTF-8"}
+    proc = subprocess.run([SYSTEM76_POWER, "graphics", mode], env=env,
+                          capture_output=True, text=True, timeout=900)
+    if proc.returncode != 0:
+        raise ApplyError("gpu: " + (proc.stderr or proc.stdout).strip())
+    return mode
+
+
+# ---------------------------------------------------------------- state ---
+
+def load_state():
+    try:
+        with open(STATE_FILE) as f:
+            state = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    return state if isinstance(state, dict) else {}
+
+
+def save_state(key, value):
+    state = load_state()
+    state[key] = value
+    os.makedirs(STATE_DIR, mode=0o755, exist_ok=True)
+    tmp = STATE_FILE + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o644)
+    with os.fdopen(fd, "w") as f:
+        json.dump(state, f, indent=2, sort_keys=True)
+        f.write("\n")
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, STATE_FILE)
+
+
+def restore():
+    """Re-apply state.json. Values are validated again, as if typed in."""
+    state = load_state()
+    if state.get("restore", True) is not True:
+        print("restore: switched off in Nexus Crate, nothing to do")
+        return 0
+    steps = []
+    if "charge" in state:
+        steps.append(("charge", lambda: apply_charge(str(state["charge"]), attempts=5)))
+    if "fan" in state:
+        steps.append(("fan", lambda: apply_fan(str(state["fan"]), attempts=3)))
+    if "panel_od" in state:
+        steps.append(("panel-od", lambda: apply_panel_od(str(state["panel_od"]), attempts=3)))
+    rgb = state.get("kbd_rgb")
+    if isinstance(rgb, dict):
+        steps.append(("kbd-rgb", lambda: apply_kbd_rgb(str(rgb.get("mode")),
+                                                       str(rgb.get("color")),
+                                                       str(rgb.get("speed")))))
+    if "kbd_brightness" in state:
+        steps.append(("kbd-brightness",
+                      lambda: apply_kbd_brightness(str(state["kbd_brightness"]), attempts=3)))
+    failed = 0
+    for name, step in steps:
+        try:
+            result = step()
+            print(f"restore: {name} = {result}")
+        except (UsageError, ApplyError, OSError) as e:
+            failed += 1
+            print(f"restore: {name} failed: {e}", file=sys.stderr)
+    if not steps:
+        print("restore: no saved settings yet")
+    return 1 if failed else 0
+
+
+# ----------------------------------------------------------------- main ---
+
+def setter(apply, key):
+    def run(*args):
+        save_state(key, apply(*args))
+        return 0
+    return run
+
+
+def set_restore(value):
+    if value not in ("on", "off"):
+        raise UsageError("restore-on-boot: expected on or off")
+    save_state("restore", value == "on")
+    return 0
+
+
+def set_gpu(mode):
+    apply_gpu(mode)  # not saved: system76-power keeps the mode itself
+    return 0
+
+
+COMMANDS = {
+    # name:          (number of arguments, handler)
+    "fan":             (1, setter(apply_fan, "fan")),
+    "charge":          (1, setter(apply_charge, "charge")),
+    "kbd-brightness":  (1, setter(apply_kbd_brightness, "kbd_brightness")),
+    "kbd-rgb":         (3, setter(apply_kbd_rgb, "kbd_rgb")),
+    "panel-od":        (1, setter(apply_panel_od, "panel_od")),
+    "gpu":             (1, set_gpu),
+    "restore-on-boot": (1, set_restore),
+    "restore":         (0, restore),
+}
+
+
+def usage():
+    print("usage: nexus-crate-helper COMMAND [VALUE...]\n"
+          "commands: " + ", ".join(COMMANDS), file=sys.stderr)
+    return 2
+
+
+def main(argv):
+    if os.geteuid() != 0:
+        print("nexus-crate-helper must run as root (through pkexec)", file=sys.stderr)
+        return 1
+    os.umask(0o022)
+    if not argv or argv[0] not in COMMANDS:
+        return usage()
+    nargs, handler = COMMANDS[argv[0]]
+    if len(argv) - 1 != nargs:
+        return usage()
+    lock_fd = os.open(LOCK_FILE, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    fcntl.flock(lock_fd, fcntl.LOCK_EX)
+    try:
+        return handler(*argv[1:])
+    except UsageError as e:
+        print(e, file=sys.stderr)
+        return 2
+    except (ApplyError, OSError, subprocess.SubprocessError) as e:
+        print(f"{argv[0]}: {e}", file=sys.stderr)
+        return 1
+    finally:
+        os.close(lock_fd)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

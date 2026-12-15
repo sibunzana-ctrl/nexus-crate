@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!-- Nexus Crate - Copyright (C) 2026 Nexus Trading Systems -->
+<!--
+  Lets the user at the active local session run ONE program as root without a
+  password: the Nexus Crate helper, at exactly the path below. The helper
+  accepts only a fixed list of commands and values (see its source).
+  Remote and inactive sessions must give an admin password.
+-->
+<policyconfig>
+  <vendor>Nexus Trading Systems</vendor>
+  <vendor_url>https://github.com/sibunzana-ctrl/nexus-crate</vendor_url>
+  <action id="io.github.sibunzana_ctrl.NexusCrate.helper">
+    <description>Change ASUS laptop hardware settings</description>
+    <message>Nexus Crate wants to change fan, battery, keyboard, display or graphics settings</message>
+    <icon_name>io.github.sibunzana_ctrl.NexusCrate</icon_name>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>yes</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/local/libexec/nexus-crate/nexus-crate-helper</annotate>
+  </action>
+</policyconfig>
