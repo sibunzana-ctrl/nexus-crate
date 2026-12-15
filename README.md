@@ -5,6 +5,20 @@ GTK4 + libadwaita. Not affiliated with ASUS.
 
 ![Nexus Crate](docs/screenshot.png)
 
+## Quick install
+
+```sh
+git clone https://github.com/sibunzana-ctrl/nexus-crate.git
+cd nexus-crate
+sudo ./install.sh
+```
+
+`install.sh` checks for GTK4, libadwaita and pkexec, and tells you what to install if any are missing.
+
+**Update:** `git pull && sudo ./install.sh` (from the `nexus-crate` folder).
+
+**Uninstall:** `sudo ./uninstall.sh`. See [Uninstall](#uninstall).
+
 ## What it does
 
 - **Fan profile:** Silent, Balanced or Turbo
