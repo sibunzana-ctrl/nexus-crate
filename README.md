@@ -42,8 +42,11 @@ replaces a general system monitor: CPU, memory, network and disk, plus what
 those don't show on an ASUS laptop, which is both fans, the fan profile and the
 NVIDIA GPU.
 
-**In the panel**, each with a small icon and fixed-width numbers so the panel
-doesn't jump. Each can be switched on or off:
+**In the panel**, in the same font and colour as the clock and the other stock
+applets, with numbers that keep a steady width so the panel doesn't jump. The
+**Icons** setting picks the style: **Show** (a small icon, a little dimmer than
+the number), **Hide** (short text labels such as CPU, RAM, FAN) or **Off**
+(numbers only, separated by ·). Each item can be switched on or off:
 
 | Item | Default |
 |---|---|
@@ -57,7 +60,7 @@ doesn't jump. Each can be switched on or off:
 **The popup** has two views. **Sensors** shows CPU, memory (used/total),
 network, disk, both fans, the fan profile, NVIDIA temperature, power and load,
 battery and charge limit, and an **Open Nexus Crate** button. **Settings** has
-the text size (Auto, Small, Medium, Large, Extra large), the refresh interval
+the icon style, the text size (Auto, Small, Medium, Large, Extra large), the refresh interval
 (0.5 to 5 s, default 1 s), the network interface (default: every physical
 interface; loopback and virtual ones are left out), and the panel switches.
 Settings are saved per user with cosmic-config, in
