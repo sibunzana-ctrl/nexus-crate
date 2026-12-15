@@ -19,7 +19,7 @@ use cosmic::widget::rectangle_tracker::{RectangleTracker, RectangleUpdate, recta
 use cosmic::widget::{Id, autosize, button, container, divider, icon, scrollable, text, toggler};
 use cosmic::{Element, surface, theme};
 
-use crate::config::{AppletConfig, REFRESH_CHOICES_MS, REFRESH_LABELS, SIZE_LABELS, SIZE_PX};
+use crate::config::{AppletConfig, ICON_MODE_LABELS, IconMode, REFRESH_CHOICES_MS, REFRESH_LABELS, SIZE_LABELS, SIZE_PX};
 use crate::sensors::{self, Hardware, NvidiaStats, Readings, Sampler, Want};
 
 const APP_ID: &str = "io.github.sibunzana_ctrl.NexusCrate.Applet";
@@ -64,6 +64,31 @@ pub enum Item {
     Battery,
 }
 
+/// Icons drawn a little dimmer than the numbers, so the numbers lead.
+const DIM: f32 = 0.7;
+
+/// The applet text colour (the panel's on-background colour, what the clock
+/// uses), dimmed like the icons. For text labels and "·" separators.
+fn dim_style(t: &cosmic::Theme) -> cosmic::iced::widget::text::Style {
+    let mut c: Color = t.cosmic().on_bg_color().into();
+    c.a = DIM;
+    let mut style = <cosmic::Theme as cosmic::iced::widget::text::Catalog>::style(t, &cosmic::theme::Text::Default);
+    style.color = Some(c);
+    style
+}
+
+enum PanelIcon {
+    Svg(&'static [u8]),
+    Named(String),
+}
+
+struct PanelItem {
+    icon: Option<PanelIcon>,
+    /// Shown instead of the icon when icons are hidden.
+    label: Option<&'static str>,
+    value: String,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tab {
     Sensors,
@@ -91,6 +116,7 @@ pub enum Message {
     Show(Item, bool),
     Refresh(usize),
     Size(usize),
+    Icons(usize),
     Interface(usize),
     ShowTab(Tab),
     OpenNexusCrate,
@@ -208,89 +234,140 @@ impl NexusApplet {
         self.config.size_px()
     }
 
+    /// Icons at the size the stock applets use (16 px on an XS panel), or
+    /// just above the chosen text size.
     fn panel_icon_size(&self) -> u16 {
         match self.text_px() {
-            Some(px) => (f32::from(px) * 1.15).round() as u16,
-            None => (f32::from(self.core.applet.suggested_size(true).0) * 0.8).round().max(12.0) as u16,
+            Some(px) => px + 2,
+            None => self.core.applet.suggested_size(true).0,
         }
     }
 
-    fn svg(&self, bytes: &'static [u8]) -> Element<'_, Message> {
-        icon::from_svg_bytes(bytes).symbolic(true).icon().size(self.panel_icon_size()).into()
+    fn icon_el(&self, i: &PanelIcon) -> Element<'_, Message> {
+        let size = self.panel_icon_size();
+        match i {
+            PanelIcon::Svg(bytes) => icon::from_svg_bytes(*bytes).symbolic(true).icon().size(size).opacity(DIM).into(),
+            PanelIcon::Named(name) => icon::from_name(name.clone()).size(size).symbolic(true).icon().opacity(DIM).into(),
+        }
     }
 
-    fn named(&self, name: String) -> Element<'_, Message> {
-        icon::from_name(name).size(self.panel_icon_size()).symbolic(true).into()
-    }
-
-    fn mono(&self, s: String) -> Element<'_, Message> {
-        let t = self.core.applet.text(s).font(cosmic::font::mono());
+    /// Panel text exactly like the stock applets (the clock): the theme's
+    /// interface font and colour. Numbers are padded with figure spaces, which
+    /// are as wide as a digit, so the width stays steady without a mono font.
+    fn panel_text(&self, s: String) -> cosmic::widget::Text<'_, cosmic::Theme> {
+        let t = self.core.applet.text(s);
         match self.text_px() {
-            Some(px) => t.size(px).into(),
-            None => t.into(),
+            Some(px) => t.size(px),
+            None => t,
         }
     }
 
-    fn panel_items(&self) -> Vec<Element<'_, Message>> {
+    fn dim_text(&self, s: String) -> Element<'_, Message> {
+        self.panel_text(s).class(cosmic::theme::Text::Custom(dim_style)).into()
+    }
+
+    fn panel_items(&self) -> Vec<PanelItem> {
         let c = &self.config;
         let r = &self.readings;
-        let mut items: Vec<(Option<Element<'_, Message>>, String)> = Vec::new();
+        let mut items = Vec::new();
+        let mut add = |icon: Option<PanelIcon>, label: Option<&'static str>, value: String| {
+            items.push(PanelItem { icon, label, value });
+        };
         if c.show_cpu {
-            items.push((Some(self.svg(ICON_CPU)), pct(r.cpu_percent)));
+            add(Some(PanelIcon::Svg(ICON_CPU)), Some("CPU"), pct(r.cpu_percent));
         }
         if c.show_temp && self.hw.has_cpu_temp() {
-            items.push((Some(self.svg(ICON_TEMP)), r.cpu_temp.map_or("--°".into(), |t| format!("{t:>2.0}°"))));
+            add(Some(PanelIcon::Svg(ICON_TEMP)), Some("TEMP"), r.cpu_temp.map_or("--°".into(), |t| format!("{t:\u{2007}>2.0}°")));
         }
         if c.show_ram {
-            items.push((Some(self.svg(ICON_RAM)), pct(r.ram.map(|(u, t)| u as f64 / t.max(1) as f64 * 100.0))));
+            add(Some(PanelIcon::Svg(ICON_RAM)), Some("RAM"), pct(r.ram.map(|(u, t)| u as f64 / t.max(1) as f64 * 100.0)));
         }
         if c.show_net {
-            items.push((None, r.net.map_or_else(|| sensors::placeholder_pair("↓", "↑"), |n| sensors::fmt_pair(n, "↓", "↑"))));
+            // The arrows already say what it is: no icon or label.
+            add(None, None, r.net.map_or_else(|| sensors::placeholder_pair("↓", "↑"), |n| sensors::fmt_pair(n, "↓", "↑")));
         }
         if c.show_disk {
-            items.push((
-                Some(self.named("drive-harddisk-symbolic".into())),
+            add(
+                Some(PanelIcon::Named("drive-harddisk-symbolic".into())),
+                Some("DISK"),
                 r.disk.map_or_else(|| sensors::placeholder_pair("R", "W"), |d| sensors::fmt_pair(d, "R", "W")),
-            ));
+            );
         }
-        let rpm_text = |v: Option<u32>| v.map_or("  --rpm".into(), |v| format!("{v:>4}rpm"));
+        let rpm_text = |v: Option<u32>| v.map_or("--rpm".into(), |v| format!("{v:\u{2007}>4}rpm"));
         if c.show_fan && self.hw.cpu_fan().is_some() {
             let rpm = self.hw.cpu_fan().and_then(|i| r.fans.get(i)).and_then(|(_, v)| *v);
-            items.push((Some(self.svg(ICON_FAN)), rpm_text(rpm)));
+            add(Some(PanelIcon::Svg(ICON_FAN)), Some("FAN"), rpm_text(rpm));
         }
         if c.show_gpu_fan && self.hw.gpu_fan().is_some() {
-            // GPU icon + rpm; the EC reports this fan, so the dGPU is never touched.
+            // The EC reports this fan, so the dGPU is never touched.
             let rpm = self.hw.gpu_fan().and_then(|i| r.fans.get(i)).and_then(|(_, v)| *v);
-            items.push((Some(self.svg(ICON_GPU)), rpm_text(rpm)));
+            add(Some(PanelIcon::Svg(ICON_GPU)), Some("GPU FAN"), rpm_text(rpm));
         }
         if c.show_profile {
             if let Some(p) = &r.profile {
-                items.push((Some(self.svg(profile_svg(p))), sensors::profile_label(p)));
+                add(Some(PanelIcon::Svg(profile_svg(p))), None, sensors::profile_label(p));
             }
         }
         if c.show_gpu && self.hw.has_nvidia() {
             let t = match (&self.gpu, &self.nvidia) {
                 (Gpu::Asleep(_), _) => "asleep".to_owned(),
-                (_, Some(NvidiaStats { temp: Some(t), .. })) => format!("{t:>2}°"),
+                (_, Some(NvidiaStats { temp: Some(t), .. })) => format!("{t:\u{2007}>2}°"),
                 _ => "--°".to_owned(),
             };
-            items.push((Some(self.svg(ICON_GPU)), t));
+            add(Some(PanelIcon::Svg(ICON_GPU)), Some("GPU"), t);
         }
         if c.show_battery {
             if let Some(b) = &r.battery {
-                items.push((Some(self.named(sensors::battery_icon(b))), format!("{:>3}%", b.percent)));
+                add(Some(PanelIcon::Named(sensors::battery_icon(b))), Some("BAT"), format!("{:\u{2007}>3}%", b.percent));
             }
         }
         items
-            .into_iter()
-            .map(|(icon, label)| {
-                let mut r = Row::new().spacing(3).align_y(Alignment::Center);
-                if let Some(i) = icon {
-                    r = r.push(i);
+    }
+
+    /// The panel row in the chosen icon style.
+    fn panel_content(&self, horizontal: bool) -> Element<'_, Message> {
+        let items = self.panel_items();
+        let mode = self.config.icon_mode();
+        // Between items: the gap between two stock applets (2 x applet padding,
+        // 16 px on an XS panel). Inside an item: icon or label to its value.
+        let gap = 2 * self.core.applet.suggested_padding(true).1;
+        let inner = 4;
+        if items.is_empty() {
+            // Everything switched off: keep something to click.
+            return self.icon_el(&PanelIcon::Svg(ICON_CPU));
+        }
+        let els: Vec<Element<'_, Message>> = match mode {
+            IconMode::Off => {
+                let mut v = Vec::new();
+                for (i, it) in items.into_iter().enumerate() {
+                    if i > 0 {
+                        v.push(self.dim_text("·".into()));
+                    }
+                    v.push(self.panel_text(it.value).into());
                 }
-                r.push(self.mono(label)).into()
-            })
-            .collect()
+                v
+            }
+            IconMode::Show | IconMode::Labels => items
+                .into_iter()
+                .map(|it| {
+                    let lead: Option<Element<'_, Message>> = match mode {
+                        IconMode::Show => it.icon.as_ref().map(|i| self.icon_el(i)),
+                        _ => it.label.map(|l| self.dim_text(l.to_owned())),
+                    };
+                    let mut r = Row::new().spacing(inner).align_y(Alignment::Center);
+                    if let Some(l) = lead {
+                        r = r.push(l);
+                    }
+                    r.push(self.panel_text(it.value)).into()
+                })
+                .collect(),
+        };
+        let spacing = if mode == IconMode::Off { 6 } else { gap };
+        if horizontal {
+            Row::with_children(els).spacing(spacing).align_y(Alignment::Center).into()
+        } else {
+            Column::with_children(els).spacing(6).align_x(Alignment::Center).into()
+        }
     }
 
     // ------------------------------------------------------------ popup ---
@@ -406,10 +483,14 @@ impl NexusApplet {
         let parent = self.popup.unwrap_or(window::Id::NONE);
         let mut c: Vec<Element<'_, Message>> = Vec::new();
 
-        // The three choices first, then the item switches.
+        // The choices first, then the item switches.
         c.push(self.dropdown_row(
             "Size",
             popup_dropdown(&SIZE_LABELS[..], Some(usize::from(k.size_index())), Message::Size, parent, Message::Surface, |m| m),
+        ));
+        c.push(self.dropdown_row(
+            "Icons",
+            popup_dropdown(&ICON_MODE_LABELS[..], Some(k.icon_mode() as usize), Message::Icons, parent, Message::Surface, |m| m),
         ));
         let refresh_idx = REFRESH_CHOICES_MS.iter().position(|&m| m == k.refresh_ms());
         c.push(self.dropdown_row(
@@ -450,7 +531,7 @@ impl NexusApplet {
 }
 
 fn pct(v: Option<f64>) -> String {
-    v.map_or("--%".into(), |p| format!("{p:>2.0}%"))
+    v.map_or("--%".into(), |p| format!("{p:\u{2007}>2.0}%"))
 }
 
 impl cosmic::Application for NexusApplet {
@@ -579,6 +660,11 @@ impl cosmic::Application for NexusApplet {
                     self.save(AppletConfig::set_refresh_ms, ms, |c, v| c.refresh_ms = v);
                 }
             }
+            Message::Icons(i) => {
+                if i < ICON_MODE_LABELS.len() {
+                    self.save(AppletConfig::set_icons, i as u8, |c, v| c.icons = v);
+                }
+            }
             Message::Size(i) => {
                 if i < SIZE_PX.len() {
                     self.save(AppletConfig::set_size, i as u8, |c, v| c.size = v);
@@ -625,16 +711,7 @@ impl cosmic::Application for NexusApplet {
 
     fn view(&self) -> Element<'_, Message> {
         let horizontal = self.core.applet.is_horizontal();
-        let mut items = self.panel_items();
-        if items.is_empty() {
-            // Everything switched off: keep something to click.
-            items.push(self.svg(ICON_CPU));
-        }
-        let content: Element<'_, Message> = if horizontal {
-            Row::with_children(items).spacing(10).align_y(Alignment::Center).into()
-        } else {
-            Column::with_children(items).spacing(6).align_x(Alignment::Center).into()
-        };
+        let content = self.panel_content(horizontal);
         let pad = self.core.applet.suggested_padding(true).0;
         let button = button::custom(content)
             .padding(if horizontal { [0, pad] } else { [pad, 0] })

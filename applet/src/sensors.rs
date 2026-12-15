@@ -469,7 +469,8 @@ pub fn rate_unit(bytes_per_s: f64) -> (f64, &'static str) {
 
 /// Plain bytes have no decimals ("95 B/s"); kB/s and up have one ("4.2 MB/s").
 fn number(v: f64, unit: &str, width: usize) -> String {
-    if unit == "B/s" { format!("{v:>width$.0}") } else { format!("{v:>width$.1}") }
+    // Padded with figure spaces (U+2007), as wide as a digit in the panel font.
+    if unit == "B/s" { format!("{v:\u{2007}>width$.0}") } else { format!("{v:\u{2007}>width$.1}") }
 }
 
 /// A single rate for the popup: "95 B/s", "73.7 kB/s", "512.0 kB/s".
@@ -490,12 +491,12 @@ pub fn fmt_pair(rate: Rate, down: &str, up: &str) -> String {
         _ => 1.0,
     };
     // Always a space after the label: "W 883.3", never "W883.3".
-    format!("{down} {} {up} {} {unit:>4}", number(rate.down / div, unit, 5), number(rate.up / div, unit, 5))
+    format!("{down} {} {up} {} {unit:\u{2007}>4}", number(rate.down / div, unit, 5), number(rate.up / div, unit, 5))
 }
 
 /// Same width as `fmt_pair`, before the first rate is known.
 pub fn placeholder_pair(down: &str, up: &str) -> String {
-    format!("{down} {:>5} {up} {:>5} {:>4}", "--", "--", "B/s")
+    format!("{down} {:\u{2007}>5} {up} {:\u{2007}>5} {:\u{2007}>4}", "--", "--", "B/s")
 }
 
 pub fn fmt_bytes(b: u64) -> String {
@@ -596,18 +597,23 @@ mod tests {
         assert_eq!(fmt_rate(999_960.0), "1.0 MB/s");
         assert_eq!(fmt_rate(4_200_000.0), "4.2 MB/s");
         // Panel: same rules, fixed width.
-        let mb = fmt_pair(Rate { down: 4_200_000.0, up: 800_000.0 }, "↓", "↑");
+        let sp = |s: String| s.replace('\u{2007}', " ");
+        let mb = sp(fmt_pair(Rate { down: 4_200_000.0, up: 800_000.0 }, "↓", "↑"));
         assert_eq!(mb, "↓   4.2 ↑   0.8 MB/s");
-        let b = fmt_pair(Rate { down: 95.0, up: 0.0 }, "↓", "↑");
+        let b = sp(fmt_pair(Rate { down: 95.0, up: 0.0 }, "↓", "↑"));
         assert_eq!(b, "↓    95 ↑     0  B/s");
-        let big = fmt_pair(Rate { down: 512_000.0, up: 1_000.0 }, "↓", "↑");
+        let big = sp(fmt_pair(Rate { down: 512_000.0, up: 1_000.0 }, "↓", "↑"));
         assert_eq!(big, "↓ 512.0 ↑   1.0 kB/s");
-        let disk = fmt_pair(Rate { down: 0.0, up: 883_300.0 }, "R", "W");
+        let disk = sp(fmt_pair(Rate { down: 0.0, up: 883_300.0 }, "R", "W"));
         assert_eq!(disk, "R   0.0 W 883.3 kB/s");
         let w = mb.chars().count();
         assert_eq!(b.chars().count(), w);
         assert_eq!(big.chars().count(), w);
         assert_eq!(placeholder_pair("↓", "↑").chars().count(), w);
+        // Padding is figure spaces, never plain spaces (those are narrower).
+        let raw = fmt_pair(Rate { down: 95.0, up: 0.0 }, "↓", "↑");
+        assert!(raw.contains('\u{2007}'));
+        assert_eq!(raw.matches(' ').count(), 4); // only the 4 separators
     }
 
     #[test]
