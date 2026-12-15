@@ -29,6 +29,55 @@ sudo ./install.sh
 - **Live sensors:** CPU temperature, fan speeds, and NVIDIA temperature, power and load
 - **Re-apply my settings:** ASUS firmware resets the charge limit when the laptop restarts.
   A small systemd service puts your saved settings back at boot and after resume.
+- **Top-bar applet (COSMIC):** live sensors in the panel. See [Top-bar applet](#top-bar-applet).
+
+## Top-bar applet
+
+![Nexus Crate Sensors popup](docs/applet.png)
+
+A native COSMIC panel applet, **Nexus Crate Sensors**, built with libcosmic. It
+replaces a general system monitor: CPU, memory, network and disk, plus what
+those don't show on an ASUS laptop, which is both fans, the fan profile and the
+NVIDIA GPU.
+
+**In the panel**, each with a small icon and fixed-width numbers so the panel
+doesn't jump. Each can be switched on or off:
+
+| Item | Default |
+|---|---|
+| CPU usage %, CPU temperature, memory % | on |
+| Network download/upload (e.g. `↓ 4.2 ↑ 0.8 MB/s`) | on |
+| CPU fan RPM, GPU fan RPM, fan profile | on |
+| Disk read/write | off |
+| GPU temperature (shows "asleep" instead of waking the GPU) | off |
+| Battery % | off |
+
+**The popup** has two views. **Sensors** shows CPU, memory (used/total),
+network, disk, both fans, the fan profile, NVIDIA temperature, power and load,
+battery and charge limit, and an **Open Nexus Crate** button. **Settings** has
+the text size (Auto, Small, Medium, Large, Extra large), the refresh interval
+(0.5 to 5 s, default 1 s), the network interface (default: every physical
+interface; loopback and virtual ones are left out), and the panel switches.
+Settings are saved per user with cosmic-config, in
+`~/.config/cosmic/io.github.sibunzana_ctrl.NexusCrate.Applet/`.
+
+It is read-only: it reads sysfs, hwmon and `/proc`, needs no root, and changes
+nothing. It never wakes a sleeping NVIDIA GPU: `nvidia-smi` runs only when the
+GPU is already awake, at most every 3 seconds, and only while the popup is open
+or the GPU temperature item is shown.
+
+**Add it to the panel:** COSMIC Settings > Desktop > Panel > Applets >
+**Add applet** > **Nexus Crate Sensors**, then drag it where you want it.
+
+**Building:** `install.sh` builds the applet with `cargo` (Rust 1.93 or newer;
+`sudo apt install cargo`) as your own user, never as root. If cargo is missing
+or the build fails, the applet is skipped and the rest of Nexus Crate still
+installs. To skip it on purpose: `sudo NEXUS_SKIP_APPLET=1 ./install.sh`. After
+an update, restart it with `pkill -f ^/usr/local/bin/nexus-crate-applet` (the
+panel starts the new one).
+
+For a bug report on another model, `nexus-crate-applet --dump` prints one set
+of readings (it never wakes the GPU).
 
 ## How it works
 
@@ -46,6 +95,7 @@ password. Remote and inactive sessions must give an admin password.
 - An ASUS laptop using the `asus-nb-wmi` kernel driver
 - `python3-gi`, `gir1.2-gtk-4.0`, `gir1.2-adw-1` and `pkexec`
 - `system76-power` for GPU mode (optional; without it the GPU row is hidden)
+- `cargo` (Rust 1.93 or newer) to build the COSMIC top-bar applet (optional; skipped without it)
 
 Tested on an ASUS TUF Gaming F17 (FX706HC) running Pop!_OS 26.04 LTS with COSMIC.
 
@@ -62,8 +112,11 @@ Then start **Nexus Crate** from your app launcher, or run `nexus-crate`.
 
 ```sh
 sudo ./uninstall.sh           # keeps your saved settings
-sudo ./uninstall.sh --purge   # also deletes /etc/nexus-crate
+sudo ./uninstall.sh --purge   # also deletes /etc/nexus-crate and your applet settings
 ```
+
+Remove **Nexus Crate Sensors** from your panel first (COSMIC Settings > Desktop >
+Panel > Applets), or the panel keeps an empty slot for it.
 
 ## Licence
 
