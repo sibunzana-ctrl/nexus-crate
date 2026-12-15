@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Nexus Crate Sensors
+Comment=CPU, memory, network, disk, fans, fan profile, NVIDIA and battery in the panel
+Exec=/usr/local/bin/nexus-crate-applet
+Terminal=false
+Categories=COSMIC;
+Keywords=COSMIC;Applet;Sensors;Temperature;Fan;CPU;Memory;Network;GPU;
+Icon=io.github.sibunzana_ctrl.NexusCrate
+NoDisplay=true
+X-CosmicApplet=true
+X-CosmicHoverPopup=Auto
