@@ -1,0 +1,4 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Nexus Crate launcher: always the system Python (PyGObject from apt), never a conda/venv one.
+exec /usr/bin/python3 /usr/local/share/nexus-crate/nexus_crate.py "$@"

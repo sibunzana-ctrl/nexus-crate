@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Nexus Crate - Copyright (C) 2026 Nexus Trading Systems
+#
+# Re-applies the settings saved in /etc/nexus-crate/state.json at boot and
+# after resume. ASUS firmware resets the battery charge limit when it
+# restarts. Does nothing if "Re-apply my settings" is switched off in the app.
+#
+# It runs after system76-power (which sets its own power profile) and after
+# any battery-limit.service, so the settings saved in Nexus Crate win.
+[Unit]
+Description=Nexus Crate: re-apply saved laptop settings
+After=multi-user.target system76-power.service battery-limit.service
+After=suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/nexus-crate/nexus-crate-helper restore
+
+[Install]
+WantedBy=multi-user.target suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate.target

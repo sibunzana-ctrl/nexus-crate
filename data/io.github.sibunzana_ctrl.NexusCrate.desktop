@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Nexus Crate
+GenericName=Laptop Control Centre
+Comment=Fan profile, battery limit, keyboard lighting and GPU mode for ASUS TUF laptops
+Exec=/usr/local/bin/nexus-crate
+Icon=io.github.sibunzana_ctrl.NexusCrate
+Terminal=false
+Categories=Settings;HardwareSettings;
+Keywords=asus;tuf;fan;battery;keyboard;rgb;gpu;armoury;
+StartupNotify=true
+StartupWMClass=io.github.sibunzana_ctrl.NexusCrate
