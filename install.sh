@@ -67,13 +67,16 @@ install_applet() {
         echo "Skipping the COSMIC applet: run install.sh with sudo from your own account to build it."
         return 0
     fi
-    # A login shell, so a rustup install in ~/.cargo/bin is found too.
-    if ! runuser -u "$BUILD_USER" -- sh -lc 'command -v cargo' >/dev/null 2>&1; then
-        echo "Skipping the COSMIC applet: cargo not found (sudo apt install cargo, then run install.sh again)."
+    # runuser sets HOME to the user's; ~/.cargo/bin covers rustup even when it
+    # didn't add itself to ~/.profile.
+    if ! runuser -u "$BUILD_USER" -- sh -lc 'PATH="$HOME/.cargo/bin:$PATH"; command -v cargo' >/dev/null 2>&1; then
+        echo "Skipping the COSMIC applet: cargo not found. To build it, see \"Top-bar applet\" in README.md:"
+        echo "  sudo apt install cargo build-essential pkg-config libxkbcommon-dev   (Pop!_OS 26.04)"
+        echo "  or Rust from https://rustup.rs on older releases. Then run install.sh again."
         return 0
     fi
     echo "Building the COSMIC applet as $BUILD_USER (the first build takes a few minutes)..."
-    if ! runuser -u "$BUILD_USER" -- sh -lc 'cd "$1" && cargo build --release --locked' sh "$SRC/applet"; then
+    if ! runuser -u "$BUILD_USER" -- sh -lc 'PATH="$HOME/.cargo/bin:$PATH"; cd "$1" && cargo build --release --locked' sh "$SRC/applet"; then
         echo "The applet build failed, so the applet was skipped. Nexus Crate itself is installed." >&2
         return 0
     fi

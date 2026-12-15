@@ -35,6 +35,8 @@ sudo ./install.sh
 
 ![Nexus Crate Sensors popup](docs/applet.png)
 
+**For the COSMIC desktop only.** The main Nexus Crate app works on any desktop.
+
 A native COSMIC panel applet, **Nexus Crate Sensors**, built with libcosmic. It
 replaces a general system monitor: CPU, memory, network and disk, plus what
 those don't show on an ASUS laptop, which is both fans, the fan profile and the
@@ -69,12 +71,22 @@ or the GPU temperature item is shown.
 **Add it to the panel:** COSMIC Settings > Desktop > Panel > Applets >
 **Add applet** > **Nexus Crate Sensors**, then drag it where you want it.
 
-**Building:** `install.sh` builds the applet with `cargo` (Rust 1.93 or newer;
-`sudo apt install cargo`) as your own user, never as root. If cargo is missing
-or the build fails, the applet is skipped and the rest of Nexus Crate still
-installs. To skip it on purpose: `sudo NEXUS_SKIP_APPLET=1 ./install.sh`. After
-an update, restart it with `pkill -f ^/usr/local/bin/nexus-crate-applet` (the
-panel starts the new one).
+**Building:** `install.sh` builds the applet with `cargo` as your own user,
+never as root. It needs Rust 1.93 or newer and these packages:
+
+```sh
+sudo apt install cargo build-essential pkg-config libxkbcommon-dev
+```
+
+apt's `cargo` is new enough on Pop!_OS 26.04. Older releases ship a Rust older
+than 1.93, so install Rust with [rustup](https://rustup.rs) there instead (and
+leave `cargo` out of the apt command). `install.sh` finds rustup's
+`~/.cargo/bin` too. The first build takes a few minutes.
+
+If cargo is missing or the build fails, the applet is skipped and the rest of
+Nexus Crate still installs. To skip it on purpose:
+`sudo NEXUS_SKIP_APPLET=1 ./install.sh`. After an update, restart it with
+`pkill -f ^/usr/local/bin/nexus-crate-applet` (the panel starts the new one).
 
 For a bug report on another model, `nexus-crate-applet --dump` prints one set
 of readings (it never wakes the GPU).
@@ -95,7 +107,8 @@ password. Remote and inactive sessions must give an admin password.
 - An ASUS laptop using the `asus-nb-wmi` kernel driver
 - `python3-gi`, `gir1.2-gtk-4.0`, `gir1.2-adw-1` and `pkexec`
 - `system76-power` for GPU mode (optional; without it the GPU row is hidden)
-- `cargo` (Rust 1.93 or newer) to build the COSMIC top-bar applet (optional; skipped without it)
+- For the COSMIC top-bar applet only (optional; skipped without them): Rust 1.93 or newer,
+  `build-essential`, `pkg-config` and `libxkbcommon-dev`. See [Top-bar applet](#top-bar-applet)
 
 Tested on an ASUS TUF Gaming F17 (FX706HC) running Pop!_OS 26.04 LTS with COSMIC.
 
