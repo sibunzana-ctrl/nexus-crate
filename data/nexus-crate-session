@@ -1,0 +1,153 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Nexus Crate - battery saver, user-session part
+# Copyright (C) 2026 Nexus Trading Systems
+#
+# This program is free software: you can redistribute it and/or modify it
+# under the terms of the GNU General Public License as published by the Free
+# Software Foundation, either version 3 of the License, or (at your option)
+# any later version. It is distributed WITHOUT ANY WARRANTY. See the LICENSE
+# file or <https://www.gnu.org/licenses/> for details.
+"""Battery saver's display option: the laptop screen at 60 Hz while battery
+saver is active.
+
+Runs as the user, no root. It follows /etc/nexus-crate/battery-saver.json,
+which the root helper writes when the charger changes, so the helper alone
+decides when battery saver is active. The refresh rate it found is saved in
+~/.local/state/nexus-crate/display-before.json and put back exactly on the
+charger, unless the rate was changed by hand in the meantime. Only built-in
+screens (eDP) are touched. It never changes brightness. Idle cost: none; it
+wakes only when a file in /etc/nexus-crate changes.
+"""
+
+import json
+import os
+import re
+import subprocess
+import sys
+
+import gi
+gi.require_version("Gio", "2.0")
+from gi.repository import Gio, GLib  # noqa: E402
+
+STATE_FILE = "/etc/nexus-crate/state.json"
+SAVER_FILE = "/etc/nexus-crate/battery-saver.json"
+RANDR = "/usr/bin/cosmic-randr"
+BEFORE = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"),
+                      "nexus-crate", "display-before.json")
+TARGET_MHZ = 60000
+
+
+def load(path):
+    try:
+        with open(path) as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def wanted():
+    """True while battery saver is active and its 60 Hz option is on."""
+    cfg = load(STATE_FILE).get("battery_saver")
+    cfg = cfg if isinstance(cfg, dict) else {}
+    opts = cfg.get("options") if isinstance(cfg.get("options"), dict) else {}
+    return load(SAVER_FILE).get("active") is True and opts.get("refresh_60", True) is True
+
+
+def outputs():
+    """{name: {"current": (w, h, mhz), "modes": [(w, h, mhz), ...]}} for built-in screens."""
+    p = subprocess.run([RANDR, "list", "--kdl"], capture_output=True, text=True, timeout=10)
+    found, name = {}, None
+    for line in p.stdout.splitlines():
+        m = re.match(r'\s*output "([^"]+)" enabled=#true', line)
+        if m:
+            name = m.group(1) if m.group(1).startswith("eDP") else None
+            if name:
+                found[name] = {"current": None, "modes": []}
+            continue
+        m = re.match(r"\s*mode (\d+) (\d+) (\d+)(.*)", line)
+        if m and name:
+            mode = (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+            found[name]["modes"].append(mode)
+            if "current=#true" in m.group(4):
+                found[name]["current"] = mode
+    return found
+
+
+def set_mode(name, w, h, mhz):
+    p = subprocess.run([RANDR, "mode", "--refresh", f"{mhz / 1000:.3f}", name, str(w), str(h)],
+                       capture_output=True, text=True, timeout=15)
+    if p.returncode != 0:
+        print(f"{name}: {(p.stderr or p.stdout).strip()}", file=sys.stderr)
+    return p.returncode == 0
+
+
+def save_before(data):
+    os.makedirs(os.path.dirname(BEFORE), exist_ok=True)
+    if data:
+        tmp = BEFORE + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(data, f, indent=2)
+        os.replace(tmp, BEFORE)
+    elif os.path.exists(BEFORE):
+        os.remove(BEFORE)
+
+
+def sync():
+    if not os.access(RANDR, os.X_OK):
+        return
+    before = load(BEFORE)
+    try:
+        screens = outputs()
+    except (OSError, subprocess.SubprocessError):
+        return
+    if wanted():
+        for name, info in screens.items():
+            cur = info["current"]
+            if name in before or not cur or cur[2] <= TARGET_MHZ + 500:
+                continue
+            slower = [m for m in info["modes"] if m[:2] == cur[:2] and m[2] < cur[2]]
+            if not slower:
+                continue
+            pick = min(slower, key=lambda m: abs(m[2] - TARGET_MHZ))
+            before[name] = {"width": cur[0], "height": cur[1], "mhz": cur[2], "set_mhz": pick[2]}
+            save_before(before)  # saved before anything changes
+            if set_mode(name, *pick):
+                print(f"{name}: {cur[2] / 1000:.3f} -> {pick[2] / 1000:.3f} Hz")
+    else:
+        for name, old in list(before.items()):
+            cur = screens.get(name, {}).get("current")
+            if cur and cur == (old["width"], old["height"], old["set_mhz"]):
+                if set_mode(name, old["width"], old["height"], old["mhz"]):
+                    print(f"{name}: back to {old['mhz'] / 1000:.3f} Hz")
+            elif cur:
+                print(f"{name}: changed by hand since, left at {cur[2] / 1000:.3f} Hz")
+            del before[name]
+        save_before(before)
+
+
+def main():
+    sys.stdout.reconfigure(line_buffering=True)  # one line at a time into the journal
+    loop = GLib.MainLoop()
+    pending = []
+
+    def later(*_):
+        # Several file events arrive per helper run; act once, after they settle.
+        if not pending:
+            pending.append(GLib.timeout_add(700, run))
+
+    def run():
+        pending.clear()
+        sync()
+        return False
+
+    monitor = Gio.File.new_for_path(os.path.dirname(STATE_FILE)).monitor_directory(
+        Gio.FileMonitorFlags.NONE, None)
+    monitor.connect("changed", later)
+    sync()
+    loop.run()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

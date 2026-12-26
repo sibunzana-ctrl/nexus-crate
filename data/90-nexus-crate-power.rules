@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Nexus Crate - Copyright (C) 2026 Nexus Trading Systems
+# Battery saver: run nexus-crate-power.service when the charger is plugged in
+# or out. --no-block keeps udev from waiting; the service does the work.
+SUBSYSTEM=="power_supply", ACTION=="change", ATTR{type}=="Mains", RUN+="/usr/bin/systemctl --no-block start nexus-crate-power.service"

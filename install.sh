@@ -8,6 +8,10 @@
 #   /usr/local/libexec/nexus-crate/nexus-crate-helper   root helper (root:root 0755)
 #   /usr/share/polkit-1/actions/io.github.sibunzana_ctrl.NexusCrate.policy
 #   /etc/systemd/system/nexus-crate-restore.service     (enabled, not started)
+#   /etc/systemd/system/nexus-crate-power.service       battery saver (enabled)
+#   /etc/udev/rules.d/90-nexus-crate-power.rules        runs it on charger changes
+#   /usr/local/libexec/nexus-crate/nexus-crate-session  battery saver, display part
+#   /usr/local/lib/systemd/user/nexus-crate-session.service  (enabled for all users)
 #   /etc/nexus-crate/                                   saved settings (state.json)
 #   /usr/local/share/nexus-crate/nexus_crate.py         GUI
 #   /usr/local/bin/nexus-crate                          launcher
@@ -43,15 +47,29 @@ echo "Installing files..."
 install -D -o root -g root -m 0755 "$SRC/helper/nexus-crate-helper" /usr/local/libexec/nexus-crate/nexus-crate-helper
 install -D -o root -g root -m 0644 "$SRC/data/$APP_ID.policy"        /usr/share/polkit-1/actions/$APP_ID.policy
 install -D -o root -g root -m 0644 "$SRC/data/nexus-crate-restore.service" /etc/systemd/system/nexus-crate-restore.service
+install -D -o root -g root -m 0644 "$SRC/data/nexus-crate-power.service" /etc/systemd/system/nexus-crate-power.service
+install -D -o root -g root -m 0644 "$SRC/data/90-nexus-crate-power.rules" /etc/udev/rules.d/90-nexus-crate-power.rules
+install -D -o root -g root -m 0755 "$SRC/data/nexus-crate-session"   /usr/local/libexec/nexus-crate/nexus-crate-session
+install -D -o root -g root -m 0644 "$SRC/data/nexus-crate-session.service" /usr/local/lib/systemd/user/nexus-crate-session.service
 install -d -o root -g root -m 0755 /etc/nexus-crate
 install -D -o root -g root -m 0644 "$SRC/nexus_crate.py"             /usr/local/share/nexus-crate/nexus_crate.py
 install -D -o root -g root -m 0755 "$SRC/data/nexus-crate"           /usr/local/bin/nexus-crate
 install -D -o root -g root -m 0644 "$SRC/data/$APP_ID.desktop"       /usr/local/share/applications/$APP_ID.desktop
 install -D -o root -g root -m 0644 "$SRC/data/$APP_ID.svg"           /usr/local/share/icons/hicolor/scalable/apps/$APP_ID.svg
 
-echo "Enabling the restore service (runs at boot and after resume)..."
+echo "Enabling the restore and battery saver services (run at boot and after resume)..."
 systemctl daemon-reload
-systemctl enable nexus-crate-restore.service
+systemctl enable nexus-crate-restore.service nexus-crate-power.service
+udevadm control --reload
+# Battery saver does nothing until it's switched on in the app; this just
+# brings it in line if it is.
+systemctl start nexus-crate-power.service || true
+systemctl --global enable nexus-crate-session.service
+if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ]; then
+    systemctl --user --machine="$SUDO_USER@" daemon-reload 2>/dev/null || true
+    systemctl --user --machine="$SUDO_USER@" restart nexus-crate-session.service 2>/dev/null \
+        || echo "The battery saver display part starts at your next log-in."
+fi
 
 command -v gtk-update-icon-cache  >/dev/null && gtk-update-icon-cache -q -t /usr/local/share/icons/hicolor || true
 
