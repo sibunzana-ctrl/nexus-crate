@@ -268,8 +268,12 @@ def on_battery():
 
 
 def write_quiet(path, value):
-    """Write one value; report a failure but carry on with the rest."""
+    """Write one value unless it is already there; report a failure but carry
+    on with the rest. Skipping unneeded writes matters: some of them (the fan
+    profile) go through the firmware, which wakes the NVIDIA card for ~20 s."""
     try:
+        if sysfs_read(path) == value:
+            return True
         write_verified(path, value)
         return True
     except (ApplyError, OSError) as e:
@@ -385,8 +389,9 @@ def capture_wifi():
 
 
 def set_wifi(before, value=None):
+    now = capture_wifi()
     for name, old in before.items():
-        if name in wifi_ifaces():
+        if name in wifi_ifaces() and now.get(name) != (value or old):
             p = iw("dev", name, "set", "power_save", value or old)
             if p.returncode != 0:
                 print(f"battery saver: wifi {name}: {(p.stderr or p.stdout).strip()}", file=sys.stderr)
@@ -402,8 +407,8 @@ def capture_fan():
 
 
 def set_fan(mode):
-    if mode is None:
-        return
+    if mode is None or capture_fan() == mode:
+        return  # a fan profile write wakes the NVIDIA card: only when needed
     try:
         apply_fan(mode)
     except (UsageError, ApplyError, OSError) as e:
@@ -418,7 +423,7 @@ def capture_kbd():
 
 
 def set_kbd(level):
-    if level is not None and SMALL_INT_RE.fullmatch(level):
+    if level is not None and SMALL_INT_RE.fullmatch(level) and capture_kbd() != level:
         write_quiet(KBD_DIR + "/brightness", level)
 
 

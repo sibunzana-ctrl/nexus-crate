@@ -128,6 +128,7 @@ def sync():
 
 
 def main():
+    sys.stdout.reconfigure(line_buffering=True)  # one line at a time into the journal
     loop = GLib.MainLoop()
     pending = []
 
