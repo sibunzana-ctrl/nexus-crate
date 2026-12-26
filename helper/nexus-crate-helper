@@ -24,12 +24,23 @@ touched:
   gpu              integrated | hybrid | nvidia | compute
   restore-on-boot  on | off
   restore          (no arguments)
+  battery-saver    on | off
+  battery-saver-option  NAME on|off   (NAME from BATTERY_OPTIONS below)
+  power-change     (no arguments)
 
 Every successful change except gpu is saved to /etc/nexus-crate/state.json.
 "restore" re-applies that file. Writes go only to the fixed sysfs files named
 below, and are read back to confirm (kbd_rgb_mode is write-only in the kernel,
-so it cannot be read back). The only program run is system76-power, by
-absolute path, for "gpu".
+so it cannot be read back). The programs run are system76-power, for "gpu",
+and iw, for battery saver's Wi-Fi option, both by absolute path.
+
+Battery saver: "power-change" runs from nexus-crate-power.service, which the
+udev rule starts when the charger is plugged in or out, and at boot and after
+resume. When battery saver is on and the laptop is on battery, it saves the
+current value of everything it is about to change in
+/etc/nexus-crate/battery-saver.json, then applies the battery values. On the
+charger it puts the saved values back exactly. The NVIDIA card's power setting
+and screen brightness are never touched.
 """
 
 import fcntl
@@ -54,6 +65,17 @@ PANEL_OD_PATHS = (
     "/sys/devices/platform/asus-nb-wmi/panel_od",
 )
 SYSTEM76_POWER = "/usr/bin/system76-power"
+IW = "/usr/sbin/iw"
+SAVER_FILE = STATE_DIR + "/battery-saver.json"
+BOOT_ID = "/proc/sys/kernel/random/boot_id"
+PCI_DEVICES = "/sys/bus/pci/devices"
+USB_DEVICES = "/sys/bus/usb/devices"
+NET_DIR = "/sys/class/net"
+CPUFREQ = "/sys/devices/system/cpu/cpufreq"
+NO_TURBO = "/sys/devices/system/cpu/intel_pstate/no_turbo"
+HDA_PARAMS = "/sys/module/snd_hda_intel/parameters"
+NVIDIA_VENDOR = "0x10de"
+HID_CLASS = "03"
 
 FAN_MODES = ("quiet", "balanced", "performance")
 THERMAL_POLICY_VALUES = {"balanced": "0", "performance": "1", "quiet": "2"}
@@ -61,6 +83,25 @@ CHARGE_LIMITS = ("60", "80", "100")
 RGB_MODES = {"static": 0, "breathing": 1, "cycle": 2, "strobe": 10}
 RGB_SPEEDS = {"slow": 0, "medium": 1, "fast": 2}
 GPU_MODES = ("integrated", "hybrid", "nvidia", "compute")
+# Battery saver options and whether each is on until the user changes it.
+# The last two are carried out in the user's session (display) and by the
+# applet; the helper only stores them.
+BATTERY_OPTIONS = {
+    "pci_pm": True,           # PCI devices without power management sleep when idle
+    "usb_autosuspend": True,  # USB devices sleep when idle, never mice or keyboards
+    "audio_ps": True,         # sound chip sleeps after 1 s of silence
+    "wifi_ps": True,          # Wi-Fi power save
+    "epp": True,              # CPU energy preference: balance_power
+    "fan_silent": True,       # Silent fan profile
+    "kbd_off": True,          # keyboard light off
+    "turbo_off": False,       # CPU turbo off
+    "refresh_60": True,       # screen at 60 Hz (user session)
+    "applet_slow": False,     # applet refreshes every 5 s (applet)
+}
+SESSION_OPTIONS = ("refresh_60", "applet_slow")
+# Changing these by hand while battery saver is active means "keep my choice":
+# battery saver stops managing that option until the next unplug.
+OVERRIDES = {"fan": "fan_silent", "kbd_brightness": "kbd_off"}
 COLOR_RE = re.compile(r"[0-9a-f]{6}")
 SMALL_INT_RE = re.compile(r"0|[1-9][0-9]?")  # no leading zeros, no sign
 
@@ -208,6 +249,348 @@ def apply_gpu(mode):
     return mode
 
 
+# -------------------------------------------------------- battery saver ---
+# Each option has capture() -> "before" data, apply(before) and
+# restore(before). apply and restore only touch what capture listed, so the
+# restore puts back exactly what was there.
+
+def on_battery():
+    """True when no mains supply is online. False if there is no way to tell."""
+    mains = []
+    for name in sorted(os.listdir(POWER_SUPPLY)):
+        d = f"{POWER_SUPPLY}/{name}"
+        try:
+            if sysfs_read(d + "/type") == "Mains":
+                mains.append(sysfs_read(d + "/online") == "1")
+        except OSError:
+            continue
+    return bool(mains) and not any(mains)
+
+
+def write_quiet(path, value):
+    """Write one value; report a failure but carry on with the rest."""
+    try:
+        write_verified(path, value)
+        return True
+    except (ApplyError, OSError) as e:
+        print(f"battery saver: {path}: {e}", file=sys.stderr)
+        return False
+
+
+def capture_controls(paths, current_wanted):
+    """Map path -> current value for each path whose value is current_wanted."""
+    before = {}
+    for path in paths:
+        try:
+            if sysfs_read(path) == current_wanted:
+                before[path] = current_wanted
+        except OSError:
+            pass
+    return before
+
+
+def pci_paths():
+    out = []
+    for dev in sorted(os.listdir(PCI_DEVICES)):
+        d = f"{PCI_DEVICES}/{dev}"
+        try:
+            if sysfs_read(d + "/vendor") == NVIDIA_VENDOR:
+                continue  # the NVIDIA driver and its udev rule manage the card
+        except OSError:
+            continue
+        out.append(d + "/power/control")
+    return out
+
+
+def usb_paths():
+    out = []
+    for dev in sorted(os.listdir(USB_DEVICES)):
+        d = f"{USB_DEVICES}/{dev}"
+        if not os.path.exists(d + "/idVendor"):
+            continue  # an interface, not a device
+        classes = set()
+        for intf in os.listdir(d):
+            try:
+                classes.add(sysfs_read(f"{d}/{intf}/bInterfaceClass"))
+            except OSError:
+                pass
+        if HID_CLASS in classes:
+            continue  # never mice, keyboards or other input devices
+        out.append(d + "/power/control")
+    return out
+
+
+def controls_option(paths_fn):
+    return (lambda: capture_controls(paths_fn(), "on"),
+            lambda before: [write_quiet(p, "auto") for p in before if os.path.exists(p)],
+            lambda before: [write_quiet(p, v) for p, v in before.items() if os.path.exists(p)])
+
+
+def capture_values(paths):
+    before = {}
+    for path in paths:
+        try:
+            before[path] = sysfs_read(path)
+        except OSError:
+            pass
+    return before
+
+
+def epp_paths():
+    try:
+        policies = sorted(os.listdir(CPUFREQ))
+    except OSError:
+        return []
+    return [f"{CPUFREQ}/{p}/energy_performance_preference" for p in policies
+            if p.startswith("policy")
+            and os.path.exists(f"{CPUFREQ}/{p}/energy_performance_preference")]
+
+
+def apply_epp(before):
+    for path in before:
+        avail = sysfs_read(os.path.dirname(path) + "/energy_performance_available_preferences")
+        if "balance_power" in avail.split():
+            write_quiet(path, "balance_power")
+
+
+def restore_values(before):
+    for path, value in before.items():
+        if os.path.exists(path):
+            write_quiet(path, value)
+
+
+def wifi_ifaces():
+    try:
+        return [n for n in sorted(os.listdir(NET_DIR))
+                if os.path.isdir(f"{NET_DIR}/{n}/wireless") and re.fullmatch(r"[a-z0-9]{1,15}", n)]
+    except OSError:
+        return []
+
+
+def iw(*args):
+    env = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C"}
+    return subprocess.run([IW, *args], env=env, capture_output=True, text=True, timeout=10)
+
+
+def capture_wifi():
+    before = {}
+    if not os.access(IW, os.X_OK):
+        return before
+    for name in wifi_ifaces():
+        p = iw("dev", name, "get", "power_save")
+        m = re.search(r"Power save:\s*(on|off)", p.stdout)
+        if p.returncode == 0 and m:
+            before[name] = m.group(1)
+    return before
+
+
+def set_wifi(before, value=None):
+    for name, old in before.items():
+        if name in wifi_ifaces():
+            p = iw("dev", name, "set", "power_save", value or old)
+            if p.returncode != 0:
+                print(f"battery saver: wifi {name}: {(p.stderr or p.stdout).strip()}", file=sys.stderr)
+
+
+def capture_fan():
+    if os.path.exists(PLATFORM_PROFILE):
+        return sysfs_read(PLATFORM_PROFILE)
+    if os.path.exists(THERMAL_POLICY):
+        value = sysfs_read(THERMAL_POLICY)
+        return next((m for m, v in THERMAL_POLICY_VALUES.items() if v == value), None)
+    return None
+
+
+def set_fan(mode):
+    if mode is None:
+        return
+    try:
+        apply_fan(mode)
+    except (UsageError, ApplyError, OSError) as e:
+        print(f"battery saver: fan: {e}", file=sys.stderr)
+
+
+def capture_kbd():
+    try:
+        return sysfs_read(KBD_DIR + "/brightness")
+    except OSError:
+        return None
+
+
+def set_kbd(level):
+    if level is not None and SMALL_INT_RE.fullmatch(level):
+        write_quiet(KBD_DIR + "/brightness", level)
+
+
+OPTION_ACTIONS = {
+    #  name:          (capture, apply, restore)
+    "pci_pm":          controls_option(pci_paths),
+    "usb_autosuspend": controls_option(usb_paths),
+    "audio_ps":        (lambda: capture_values([HDA_PARAMS + "/power_save",
+                                                HDA_PARAMS + "/power_save_controller"]),
+                        lambda before: [write_quiet(p, "1" if p.endswith("power_save") else "Y")
+                                        for p in before],
+                        restore_values),
+    "wifi_ps":         (capture_wifi, lambda before: set_wifi(before, "on"), set_wifi),
+    "epp":             (lambda: capture_values(epp_paths()), apply_epp, restore_values),
+    "fan_silent":      (capture_fan, lambda before: set_fan("quiet"), set_fan),
+    "kbd_off":         (capture_kbd, lambda before: set_kbd("0"), set_kbd),
+    "turbo_off":       (lambda: capture_values([NO_TURBO]),
+                        lambda before: [write_quiet(p, "1") for p in before], restore_values),
+}
+# Settings that survive a reboot. After a reboot on battery, the saved values
+# from the old boot only matter for these.
+SURVIVES_REBOOT = {"fan_silent": ("quiet", capture_fan, set_fan),
+                   "kbd_off": ("0", capture_kbd, set_kbd)}
+
+
+def saver_config(state=None):
+    cfg = (state or load_state()).get("battery_saver")
+    cfg = cfg if isinstance(cfg, dict) else {}
+    opts = cfg.get("options") if isinstance(cfg.get("options"), dict) else {}
+    options = {k: opts.get(k, default) is True for k, default in BATTERY_OPTIONS.items()}
+    return cfg.get("enabled") is True, options
+
+
+def load_saver():
+    try:
+        with open(SAVER_FILE) as f:
+            st = json.load(f)
+    except (OSError, ValueError):
+        st = {}
+    if not isinstance(st, dict):
+        st = {}
+    st.setdefault("active", False)
+    if not isinstance(st.get("before"), dict):
+        st["before"] = {}
+    if not isinstance(st.get("overridden"), list):
+        st["overridden"] = []
+    return st
+
+
+def write_json(path, data):
+    os.makedirs(STATE_DIR, mode=0o755, exist_ok=True)
+    tmp = path + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o644)
+    with os.fdopen(fd, "w") as f:
+        json.dump(data, f, indent=2, sort_keys=True)
+        f.write("\n")
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def boot_id():
+    try:
+        return sysfs_read(BOOT_ID)
+    except OSError:
+        return ""
+
+
+def deactivate(st):
+    for name, before in list(st["before"].items()):
+        if name in OPTION_ACTIONS:
+            OPTION_ACTIONS[name][2](before)
+            print(f"battery saver: restored {name}")
+        del st["before"][name]
+        write_json(SAVER_FILE, st)
+    st.update(active=False, before={}, overridden=[])
+    write_json(SAVER_FILE, st)
+
+
+def power_change():
+    """Bring battery saver in line with the charger. Safe to run any time."""
+    enabled, options = saver_config()
+    st = load_saver()
+    now_boot = boot_id()
+    if st["active"] and st.get("boot_id") != now_boot:
+        # Saved before the last shutdown. Most values reset at boot; put back
+        # only those that survive it, and only if they still hold our value.
+        for name, before in st["before"].items():
+            if name in SURVIVES_REBOOT:
+                ours, capture, restore_fn = SURVIVES_REBOOT[name]
+                if capture() == ours:
+                    restore_fn(before)
+                    print(f"battery saver: restored {name} from the last boot")
+        st.update(active=False, before={}, overridden=[])
+        write_json(SAVER_FILE, st)
+    battery = on_battery()
+    if enabled and battery:
+        if not st["active"]:
+            st.update(active=True, boot_id=now_boot, since=int(time.time()), before={}, overridden=[])
+            write_json(SAVER_FILE, st)
+        for name, (capture, apply_fn, restore_fn) in OPTION_ACTIONS.items():
+            wanted = options[name] and name not in st["overridden"]
+            if wanted and name not in st["before"]:
+                st["before"][name] = capture()
+                write_json(SAVER_FILE, st)  # saved before anything changes
+                apply_fn(st["before"][name])
+                print(f"battery saver: applied {name}")
+            elif wanted:
+                apply_fn(st["before"][name])  # again: resume can undo some
+            elif name in st["before"]:
+                restore_fn(st["before"].pop(name))
+                write_json(SAVER_FILE, st)
+                print(f"battery saver: restored {name} (option off)")
+    elif st["active"]:
+        deactivate(st)
+        print("battery saver: off, everything restored" if battery else
+              "battery saver: on the charger, everything restored")
+    return 0
+
+
+def run_power_change():
+    # The charger can change again while this runs; check until it settles.
+    for _ in range(3):
+        before = on_battery()
+        power_change()
+        if on_battery() == before:
+            return 0
+    return 0
+
+
+def set_battery_saver(value):
+    if value not in ("on", "off"):
+        raise UsageError("battery-saver: expected on or off")
+    state = load_state()
+    cfg = state.get("battery_saver") if isinstance(state.get("battery_saver"), dict) else {}
+    cfg["enabled"] = value == "on"
+    save_state("battery_saver", cfg)
+    return run_power_change()
+
+
+def set_battery_option(name, value):
+    if name not in BATTERY_OPTIONS:
+        raise UsageError(f"battery-saver-option: NAME must be one of {', '.join(BATTERY_OPTIONS)}")
+    if value not in ("on", "off"):
+        raise UsageError("battery-saver-option: expected on or off")
+    state = load_state()
+    cfg = state.get("battery_saver") if isinstance(state.get("battery_saver"), dict) else {}
+    opts = cfg.get("options") if isinstance(cfg.get("options"), dict) else {}
+    opts[name] = value == "on"
+    cfg["options"] = opts
+    save_state("battery_saver", cfg)
+    if name in SESSION_OPTIONS:
+        return 0
+    st = load_saver()
+    if value == "on" and name in st["overridden"]:
+        st["overridden"].remove(name)
+        write_json(SAVER_FILE, st)
+    return run_power_change()
+
+
+def note_override(key):
+    """The user just set `key` by hand: battery saver stops managing it until
+    the next unplug, and won't put the old value back on the charger."""
+    name = OVERRIDES.get(key)
+    st = load_saver()
+    if name and st["active"]:
+        st["before"].pop(name, None)
+        if name not in st["overridden"]:
+            st["overridden"].append(name)
+        write_json(SAVER_FILE, st)
+
+
 # ---------------------------------------------------------------- state ---
 
 def load_state():
@@ -222,15 +605,7 @@ def load_state():
 def save_state(key, value):
     state = load_state()
     state[key] = value
-    os.makedirs(STATE_DIR, mode=0o755, exist_ok=True)
-    tmp = STATE_FILE + ".tmp"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o644)
-    with os.fdopen(fd, "w") as f:
-        json.dump(state, f, indent=2, sort_keys=True)
-        f.write("\n")
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, STATE_FILE)
+    write_json(STATE_FILE, state)
 
 
 def restore():
@@ -272,6 +647,7 @@ def restore():
 def setter(apply, key):
     def run(*args):
         save_state(key, apply(*args))
+        note_override(key)
         return 0
     return run
 
@@ -298,6 +674,9 @@ COMMANDS = {
     "gpu":             (1, set_gpu),
     "restore-on-boot": (1, set_restore),
     "restore":         (0, restore),
+    "battery-saver":   (1, set_battery_saver),
+    "battery-saver-option": (2, set_battery_option),
+    "power-change":    (0, run_power_change),
 }
 
 

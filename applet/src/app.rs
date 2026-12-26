@@ -19,6 +19,7 @@ use cosmic::widget::rectangle_tracker::{RectangleTracker, RectangleUpdate, recta
 use cosmic::widget::{Id, autosize, button, container, divider, icon, scrollable, text, toggler};
 use cosmic::{Element, surface, theme};
 
+use crate::saver::Saver;
 use crate::config::{AppletConfig, ICON_MODE_LABELS, IconMode, REFRESH_CHOICES_MS, REFRESH_LABELS, SIZE_LABELS, SIZE_PX};
 use crate::sensors::{self, Hardware, NvidiaStats, Readings, Sampler, Want};
 
@@ -140,6 +141,8 @@ pub struct NexusApplet {
     smi_busy: bool,
     smi_last: Option<Instant>,
     tab: Tab,
+    saver: Saver,
+    on_battery: bool,
     /// Dropdown labels and the interface each one selects ("" = all physical).
     iface_labels: Vec<String>,
     iface_values: Vec<String>,
@@ -165,11 +168,23 @@ impl NexusApplet {
         }
     }
 
+    /// Polling an awake GPU can keep it awake. Poll for the panel's GPU item
+    /// (the user turned GPU stats on), or while the popup is open on the
+    /// charger. Never otherwise on battery.
     fn nvidia_wanted(&self) -> bool {
-        self.popup_open || self.config.show_gpu
+        self.config.show_gpu || (self.popup_open && !self.on_battery)
+    }
+
+    /// The refresh interval: the one chosen in Settings, or at least 5 s while
+    /// battery saver is active and its "applet refreshes every 5 seconds" option is on.
+    fn refresh_ms(&self) -> u32 {
+        let ms = self.config.refresh_ms();
+        if self.saver.active && self.saver.applet_slow { ms.max(5000) } else { ms }
     }
 
     fn tick(&mut self) -> Task<Message> {
+        self.on_battery = self.hw.on_battery();
+        self.saver = Saver::read();
         let want = self.want();
         self.sampler.reset_unwanted(&want);
         self.readings = self.sampler.sample(&self.hw, &want, &self.config.net_iface);
@@ -189,7 +204,7 @@ impl NexusApplet {
                 return Task::none();
             }
         }
-        let interval = Duration::from_millis(u64::from(self.config.refresh_ms())).max(NVIDIA_MIN_INTERVAL);
+        let interval = Duration::from_millis(u64::from(self.refresh_ms())).max(NVIDIA_MIN_INTERVAL);
         // Ticks jitter by a few ms; don't let that push a poll to the next tick.
         let due = self.smi_last.is_none_or(|t| t.elapsed() + Duration::from_millis(150) >= interval);
         if self.nvidia_wanted() && self.hw.has_nvidia_smi && !self.smi_busy && due {
@@ -445,6 +460,7 @@ impl NexusApplet {
             match (&self.gpu, &self.nvidia) {
                 (Gpu::Asleep(s), _) => c.push(self.value_row("Status", format!("Asleep ({s})"))),
                 (_, _) if !self.hw.has_nvidia_smi => c.push(self.value_row("Status", "Awake (no nvidia-smi)")),
+                (_, _) if !self.nvidia_wanted() => c.push(self.value_row("Status", "Awake, not polled on battery")),
                 (_, None) => c.push(self.value_row("Status", "Awake, reading…")),
                 (_, Some(n)) => {
                     c.push(self.value_row("Temperature", n.temp.map_or("n/a".into(), |t| format!("{t} °C"))));
@@ -454,6 +470,8 @@ impl NexusApplet {
             }
             if let Gpu::Asleep(_) = self.gpu {
                 c.push(padded_control(text::caption("Not polled while asleep, so it stays asleep.")).into());
+            } else if !self.nvidia_wanted() {
+                c.push(padded_control(text::caption("Turn on the GPU item in Settings to read it on battery.")).into());
             }
         }
 
@@ -461,6 +479,7 @@ impl NexusApplet {
             c.push(sep());
             c.push(self.heading("Battery"));
             c.push(self.value_row("Charge", format!("{}% · {}", b.percent, b.status)));
+            c.push(self.value_row("Battery saver", self.saver.label()));
             c.push(self.value_row(
                 "Charge limit",
                 match b.limit {
@@ -571,6 +590,8 @@ impl cosmic::Application for NexusApplet {
             smi_busy: false,
             smi_last: None,
             tab: Tab::Sensors,
+            saver: Saver::default(),
+            on_battery: false,
             iface_labels: Vec::new(),
             iface_values: Vec::new(),
         };
@@ -702,7 +723,7 @@ impl cosmic::Application for NexusApplet {
     fn subscription(&self) -> Subscription<Message> {
         Subscription::batch([
             rectangle_tracker_subscription(0).map(|e| Message::Rectangle(e.1)),
-            cosmic::iced::time::every(Duration::from_millis(u64::from(self.config.refresh_ms())))
+            cosmic::iced::time::every(Duration::from_millis(u64::from(self.refresh_ms())))
                 .map(|_| Message::Tick),
             activation_token_subscription(0).map(Message::Token),
             self.core.watch_config::<AppletConfig>(APP_ID).map(|u| Message::Config(u.config)),

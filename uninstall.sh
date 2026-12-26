@@ -4,7 +4,8 @@
 #
 # Usage: sudo ./uninstall.sh           remove the app and panel applet, keep settings
 #        sudo ./uninstall.sh --purge   also delete the saved settings (/etc/nexus-crate,
-#                                      and the applet's settings for the user running sudo)
+#                                      and the applet, window and display settings of the
+#                                      user running sudo)
 #
 # Remove "Nexus Crate Sensors" from your panel first (COSMIC Settings > Desktop >
 # Panel > Applets), or the panel keeps an empty slot for it.
@@ -20,8 +21,21 @@ if [ "$(id -u)" -ne 0 ]; then
     exit 1
 fi
 
-systemctl disable nexus-crate-restore.service 2>/dev/null || true
-rm -f /etc/systemd/system/nexus-crate-restore.service
+# Put back anything battery saver changed (the display part follows within a second).
+if grep -q '"active": true' /etc/nexus-crate/battery-saver.json 2>/dev/null; then
+    echo "Battery saver is active: putting the saved settings back first..."
+    /usr/local/libexec/nexus-crate/nexus-crate-helper battery-saver off || true
+    sleep 2
+fi
+systemctl --global disable nexus-crate-session.service 2>/dev/null || true
+if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ]; then
+    systemctl --user --machine="$SUDO_USER@" stop nexus-crate-session.service 2>/dev/null || true
+fi
+rm -f /usr/local/lib/systemd/user/nexus-crate-session.service
+rm -f /etc/udev/rules.d/90-nexus-crate-power.rules
+udevadm control --reload 2>/dev/null || true
+systemctl disable nexus-crate-restore.service nexus-crate-power.service 2>/dev/null || true
+rm -f /etc/systemd/system/nexus-crate-restore.service /etc/systemd/system/nexus-crate-power.service
 systemctl daemon-reload
 
 rm -f  /usr/share/polkit-1/actions/$APP_ID.policy
@@ -42,7 +56,8 @@ if [ "${1:-}" = "--purge" ]; then
     rm -rf /etc/nexus-crate
     if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ]; then
         USER_HOME=$(getent passwd "$SUDO_USER" | cut -d: -f6)
-        [ -n "$USER_HOME" ] && rm -rf "$USER_HOME/.config/cosmic/$APP_ID.Applet"
+        [ -n "$USER_HOME" ] && rm -rf "$USER_HOME/.config/cosmic/$APP_ID.Applet" \
+            "$USER_HOME/.config/nexus-crate" "$USER_HOME/.local/state/nexus-crate"
     fi
     echo "Nexus Crate removed, saved settings deleted."
 else

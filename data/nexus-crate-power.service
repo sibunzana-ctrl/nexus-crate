@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Nexus Crate - Copyright (C) 2026 Nexus Trading Systems
+#
+# Battery saver: applies the battery settings when the charger is unplugged
+# and puts the saved values back when it is plugged in. Started by
+# 90-nexus-crate-power.rules on every charger change, and at boot and after
+# resume (after nexus-crate-restore, so the battery values win while on
+# battery). Does nothing when battery saver is switched off in the app.
+[Unit]
+Description=Nexus Crate: battery saver
+After=multi-user.target system76-power.service nexus-crate-restore.service
+After=suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/nexus-crate/nexus-crate-helper power-change
+
+[Install]
+WantedBy=multi-user.target suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate.target

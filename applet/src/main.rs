@@ -6,6 +6,7 @@
 
 mod app;
 mod config;
+mod saver;
 mod sensors;
 
 fn main() -> cosmic::iced::Result {

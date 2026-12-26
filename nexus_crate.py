@@ -33,6 +33,10 @@ VERSION = "1.1.1"
 HELPER = "/usr/local/libexec/nexus-crate/nexus-crate-helper"
 PKEXEC = "/usr/bin/pkexec"
 STATE_FILE = "/etc/nexus-crate/state.json"
+SAVER_FILE = "/etc/nexus-crate/battery-saver.json"
+SETTINGS_FILE = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"),
+                             "nexus-crate", "settings.json")
+POWER_SUPPLY = "/sys/class/power_supply"
 
 PLATFORM_PROFILE = "/sys/firmware/acpi/platform_profile"
 PLATFORM_CHOICES = "/sys/firmware/acpi/platform_profile_choices"
@@ -53,6 +57,25 @@ RGB_MODES = (("static", "Static"), ("breathing", "Breathing"),
 RGB_SPEEDS = (("slow", "Slow"), ("medium", "Medium"), ("fast", "Fast"))
 GPU_MODES = (("integrated", "Integrated"), ("hybrid", "Hybrid"),
              ("nvidia", "NVIDIA"), ("compute", "Compute"))
+# Battery saver options: (key, title, subtitle, on until changed). Same keys
+# and defaults as BATTERY_OPTIONS in the helper.
+SAVER_OPTIONS = (
+    ("pci_pm", "Idle PCI devices sleep",
+     "The NVMe drive, Wi-Fi, Ethernet and chipset parts that don't manage their own power", True),
+    ("usb_autosuspend", "Idle USB devices sleep", "Never mice or keyboards", True),
+    ("audio_ps", "Sound chip sleeps when silent", "After 1 second. Can cause a faint click", True),
+    ("wifi_ps", "Wi-Fi power save", "Can add a little network delay", True),
+    ("epp", "CPU prefers saving power", "Energy preference balance_power instead of "
+     "balance_performance", True),
+    ("fan_silent", "Silent fan profile", "Runs a little warmer", True),
+    ("kbd_off", "Keyboard light off", "", True),
+    ("turbo_off", "CPU turbo off", "Slower bursts. The firmware already limits the CPU on battery",
+     False),
+    ("refresh_60", "Screen at 60 Hz", "Instead of the usual rate. Changes in your session, "
+     "no root", True),
+    ("applet_slow", "Panel applet refreshes every 5 seconds", "", False),
+)
+
 GPU_HELP = {
     "integrated": "Intel graphics only, NVIDIA powered off. Best battery life.",
     "hybrid": "Intel drives the screen and NVIDIA runs apps on demand.",
@@ -90,13 +113,43 @@ def find_nvidia_gpu():
     return None
 
 
-def load_state():
+def load_json(path):
     try:
-        with open(STATE_FILE) as f:
-            state = json.load(f)
-        return state if isinstance(state, dict) else {}
+        with open(path) as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
     except (OSError, ValueError):
         return {}
+
+
+def load_state():
+    return load_json(STATE_FILE)
+
+
+def on_battery():
+    """True when no mains supply is online."""
+    mains = [read(d + "/online") == "1" for d in glob.glob(POWER_SUPPLY + "/*")
+             if read(d + "/type") == "Mains"]
+    return bool(mains) and not any(mains)
+
+
+def saver_settings(state):
+    cfg = state.get("battery_saver") if isinstance(state.get("battery_saver"), dict) else {}
+    opts = cfg.get("options") if isinstance(cfg.get("options"), dict) else {}
+    return (cfg.get("enabled") is True,
+            {k: opts.get(k, default) is True for k, _, _, default in SAVER_OPTIONS})
+
+
+def load_settings():
+    return load_json(SETTINGS_FILE)
+
+
+def save_settings(settings):
+    os.makedirs(os.path.dirname(SETTINGS_FILE), exist_ok=True)
+    tmp = SETTINGS_FILE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(settings, f, indent=2)
+    os.replace(tmp, SETTINGS_FILE)
 
 
 class Hardware:
@@ -194,8 +247,10 @@ class Window(Adw.ApplicationWindow):
         self.toasts.set_child(view)
         self.set_content(self.toasts)
 
+        self.settings = load_settings()
         self.build_performance()
         self.build_battery()
+        self.build_battery_saver()
         self.build_keyboard()
         self.build_display()
         self.build_graphics()
@@ -211,6 +266,7 @@ class Window(Adw.ApplicationWindow):
         self.tick()
         self.timer = GLib.timeout_add_seconds(2, self.tick)
         self.connect("close-request", self.on_close)
+        self.connect("notify::is-active", lambda *_: self.is_active() and self.tick())
 
     def on_close(self, *_):
         GLib.source_remove(self.timer)
@@ -255,6 +311,30 @@ class Window(Adw.ApplicationWindow):
         self.charge_combo.connect("notify::selected", self.on_charge)
         g.add(self.charge_switch)
         g.add(self.charge_combo)
+
+    def build_battery_saver(self):
+        self.saver_switch = None
+        if not self.hw.battery:
+            return
+        g = self.group("Battery saver",
+                       "Screen brightness is never changed, so your own brightness rules keep working")
+        self.saver_switch = Adw.SwitchRow(
+            title="Battery saver",
+            subtitle="When the charger is unplugged, switch on the settings ticked below. "
+                     "Everything goes back exactly when it's plugged in again.")
+        self.saver_switch.connect("notify::active", self.on_saver)
+        g.add(self.saver_switch)
+        self.saver_status = Adw.ActionRow(title="Status", subtitle="—")
+        self.saver_status.add_css_class("property")
+        g.add(self.saver_status)
+        self.saver_checks = {}
+        for key, title, subtitle, _ in SAVER_OPTIONS:
+            check = Gtk.CheckButton(valign=Gtk.Align.CENTER)
+            row = Adw.ActionRow(title=title, subtitle=subtitle, activatable_widget=check)
+            row.add_prefix(check)
+            check.connect("toggled", self.on_saver_option, key)
+            self.saver_checks[key] = (check, row, subtitle)
+            g.add(row)
 
     def build_keyboard(self):
         self.kbd_switch = None
@@ -344,6 +424,13 @@ class Window(Adw.ApplicationWindow):
             row.add_css_class("property")
             self.sensor_rows[key] = row
             g.add(row)
+        if self.hw.nvidia:
+            self.gpu_battery_switch = Adw.SwitchRow(
+                title="Read NVIDIA stats on battery",
+                subtitle="Off saves power. Stats are only read while this window is in front.",
+                active=self.settings.get("nvidia_stats_on_battery") is True)
+            self.gpu_battery_switch.connect("notify::active", self.on_gpu_battery)
+            g.add(self.gpu_battery_switch)
 
     def build_system(self):
         g = self.group("System")
@@ -385,8 +472,69 @@ class Window(Adw.ApplicationWindow):
             if self.od_switch:
                 self.od_switch.set_active(read(self.hw.panel_od) == "1")
             self.restore_switch.set_active(self.state.get("restore", True) is True)
+            if self.saver_switch:
+                self.sync_saver()
         finally:
             self.syncing = False
+
+    def sync_saver(self):
+        enabled, options = saver_settings(self.state)
+        self.saver_switch.set_active(enabled)
+        active = load_json(SAVER_FILE).get("active") is True
+        if not enabled:
+            status = "Off. Nothing changes when you unplug."
+        elif active:
+            status = "Active: on battery, the ticked settings are applied"
+        elif on_battery():
+            status = "On battery, applying…"
+        else:
+            status = "Waiting: applies when the charger is unplugged"
+        self.saver_status.set_subtitle(status)
+        already = self.already_saving()
+        for key, (check, row, subtitle) in self.saver_checks.items():
+            check.set_active(options[key])
+            note = "Already on all the time on this laptop" if key in already else ""
+            row.set_subtitle(" · ".join(t for t in (subtitle, note) if t))
+
+    def already_saving(self):
+        """Options whose battery value is already set while on the charger (so
+        they change nothing). Read only while battery saver is not active."""
+        if load_json(SAVER_FILE).get("active") is True:
+            return getattr(self, "_already", set())
+        found = set()
+        if (read("/sys/module/snd_hda_intel/parameters/power_save") == "1"
+                and read("/sys/module/snd_hda_intel/parameters/power_save_controller") == "Y"):
+            found.add("audio_ps")
+        usb = []
+        for d in glob.glob("/sys/bus/usb/devices/*"):
+            if not os.path.exists(d + "/idVendor"):
+                continue
+            classes = {read(i) for i in glob.glob(d + "/*/bInterfaceClass")}
+            if "03" not in classes:
+                usb.append(read(d + "/power/control"))
+        if usb and all(c == "auto" for c in usb):
+            found.add("usb_autosuspend")
+        if self._wifi_power_save_on():
+            found.add("wifi_ps")
+        self._already = found
+        return found
+
+    def _wifi_power_save_on(self):
+        now = GLib.get_monotonic_time()
+        cached = getattr(self, "_wifi_cache", None)
+        if cached and now - cached[0] < 60_000_000:
+            return cached[1]
+        on = False
+        names = [os.path.basename(os.path.dirname(w)) for w in glob.glob("/sys/class/net/*/wireless")]
+        if names and os.access("/usr/sbin/iw", os.X_OK):
+            try:
+                out = [subprocess.run(["/usr/sbin/iw", "dev", n, "get", "power_save"],
+                                      capture_output=True, text=True, timeout=3).stdout for n in names]
+                on = all("Power save: on" in o for o in out)
+            except (OSError, subprocess.SubprocessError):
+                pass
+        self._wifi_cache = (now, on)
+        return on
 
     def tick(self):
         self.sync()
@@ -431,6 +579,11 @@ class Window(Adw.ApplicationWindow):
             if status != "active":
                 # Never wake a sleeping dGPU: nvidia-smi would power it up.
                 rows["nvidia"].set_subtitle(f"Asleep ({status}). Not polled, to save battery")
+            elif not self.is_active():
+                # Polling a card that's awake can keep it awake: only while in front.
+                rows["nvidia"].set_subtitle("Awake. Not polled while this window is in the background")
+            elif on_battery() and not self.gpu_battery_switch.get_active():
+                rows["nvidia"].set_subtitle("Awake. Not polled on battery (see the switch below)")
             elif not self.hw.nvidia_smi:
                 rows["nvidia"].set_subtitle("Awake (nvidia-smi not installed)")
             elif not self.smi_busy:
@@ -503,6 +656,26 @@ class Window(Adw.ApplicationWindow):
         if self.syncing:
             return
         self.change(["panel-od", "1" if self.od_switch.get_active() else "0"], "Panel overdrive")
+
+    def on_saver(self, *_):
+        if self.syncing:
+            return
+        self.change(["battery-saver", "on" if self.saver_switch.get_active() else "off"],
+                    "Battery saver")
+
+    def on_saver_option(self, check, key):
+        if self.syncing:
+            return
+        self.change(["battery-saver-option", key, "on" if check.get_active() else "off"],
+                    "Battery saver option")
+
+    def on_gpu_battery(self, row, _pspec):
+        self.settings["nvidia_stats_on_battery"] = row.get_active()
+        try:
+            save_settings(self.settings)
+        except OSError as e:
+            self.toasts.add_toast(Adw.Toast(title=f"Couldn't save the setting: {e}", timeout=6))
+        self.tick()
 
     def on_restore(self, *_):
         if self.syncing:

@@ -56,6 +56,8 @@ pub struct Hardware {
     nvidia: Option<PathBuf>,
     pub has_nvidia_smi: bool,
     battery: Option<PathBuf>,
+    /// `online` files of the mains (charger) supplies.
+    mains: Vec<PathBuf>,
 }
 
 impl Hardware {
@@ -80,6 +82,7 @@ impl Hardware {
             .map(|rd| rd.filter_map(|e| e.ok().map(|e| e.path())).collect())
             .unwrap_or_default();
         bats.sort();
+        let mains = bats.iter().filter(|p| read(p.join("type")).as_deref() == Some("Mains")).map(|p| p.join("online")).collect();
         let battery = bats.into_iter().find(|p| read(p.join("type")).as_deref() == Some("Battery"));
         Self {
             cpu_temp,
@@ -87,7 +90,13 @@ impl Hardware {
             nvidia: find_nvidia_gpu(),
             has_nvidia_smi: Path::new(NVIDIA_SMI).is_file(),
             battery,
+            mains,
         }
+    }
+
+    /// True when no charger is plugged in. False if there is no way to tell.
+    pub fn on_battery(&self) -> bool {
+        !self.mains.is_empty() && self.mains.iter().all(|p| read(p).as_deref() != Some("1"))
     }
 
     /// Index into `fans` of the CPU fan: the one labelled so, else the first.

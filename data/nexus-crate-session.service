@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Nexus Crate - Copyright (C) 2026 Nexus Trading Systems
+# Battery saver's user-session part: the laptop screen at 60 Hz on battery.
+# Runs as the user, no root. Enabled for all users by install.sh.
+[Unit]
+Description=Nexus Crate: battery saver (display)
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+ExecStart=/usr/local/libexec/nexus-crate/nexus-crate-session
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=graphical-session.target
