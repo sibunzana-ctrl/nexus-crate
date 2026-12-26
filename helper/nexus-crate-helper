@@ -91,7 +91,7 @@ BATTERY_OPTIONS = {
     "usb_autosuspend": True,  # USB devices sleep when idle, never mice or keyboards
     "audio_ps": True,         # sound chip sleeps after 1 s of silence
     "wifi_ps": True,          # Wi-Fi power save
-    "epp": True,              # CPU energy preference: balance_power
+    "epp": False,             # CPU energy preference: balance_power (no saving measured)
     "fan_silent": True,       # Silent fan profile
     "kbd_off": True,          # keyboard light off
     "turbo_off": False,       # CPU turbo off

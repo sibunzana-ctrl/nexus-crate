@@ -66,7 +66,7 @@ SAVER_OPTIONS = (
     ("audio_ps", "Sound chip sleeps when silent", "After 1 second. Can cause a faint click", True),
     ("wifi_ps", "Wi-Fi power save", "Can add a little network delay", True),
     ("epp", "CPU prefers saving power", "Energy preference balance_power instead of "
-     "balance_performance", True),
+     "balance_performance. Saved nothing at idle in testing", False),
     ("fan_silent", "Silent fan profile", "Runs a little warmer", True),
     ("kbd_off", "Keyboard light off", "", True),
     ("turbo_off", "CPU turbo off", "Slower bursts. The firmware already limits the CPU on battery",
