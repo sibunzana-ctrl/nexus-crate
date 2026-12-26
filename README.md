@@ -29,7 +29,49 @@ sudo ./install.sh
 - **Live sensors:** CPU temperature, fan speeds, and NVIDIA temperature, power and load
 - **Re-apply my settings:** ASUS firmware resets the charge limit when the laptop restarts.
   A small systemd service puts your saved settings back at boot and after resume.
+- **Battery saver:** battery settings of your choice while the charger is out, put back exactly
+  when it's plugged in. See [Battery saver](#battery-saver).
 - **Top-bar applet (COSMIC):** live sensors in the panel. See [Top-bar applet](#top-bar-applet).
+
+## Battery saver
+
+When the charger is unplugged, Nexus Crate switches on the battery settings
+you've ticked. When it's plugged in again, it puts back exactly what was there
+before. It is off until you switch it on in the app's **Battery saver**
+section, and each setting has its own checkbox:
+
+| Setting | Default |
+|---|---|
+| Idle PCI devices sleep (only those that don't manage their own power; never the NVIDIA card) | on |
+| Idle USB devices sleep (never mice or keyboards) | on |
+| Sound chip sleeps when silent | on |
+| Wi-Fi power save | on |
+| Silent fan profile | on |
+| Keyboard light off | on |
+| Screen at 60 Hz (built-in screen only) | on |
+| CPU energy preference `balance_power` | off |
+| CPU turbo off | off |
+| Panel applet refreshes every 5 seconds | off |
+
+Screen brightness is never changed, so your own brightness rules keep working.
+If you change the fan profile or keyboard light yourself while on battery,
+your choice is kept, also after you plug in. The app shows "Already on all the
+time on this laptop" for settings your system already uses on the charger.
+
+**What it saves:** on the test laptop (below), idle draw on battery went from
+about 16 W to about 9 W. Most of that comes from the NVIDIA card staying
+asleep, which saves about 5 to 6 W: Nexus Crate never wakes it. At idle,
+none of the settings above saved a measurable amount on its own. Silent
+lowers the CPU power limits (from 80/105 W to 35/65 W on the test laptop), so
+it may save power under load, but that hasn't been measured.
+
+Switching the fan profile goes through the laptop's firmware, which wakes the
+NVIDIA card for about 20 seconds. With Silent ticked that happens once at
+unplug and once when you plug in.
+
+It works at boot, after resume, and after a reboot on battery: the values to
+put back are saved, with the boot they belong to, in
+`/etc/nexus-crate/battery-saver.json`.
 
 ## Top-bar applet
 
@@ -59,7 +101,7 @@ the number), **Hide** (short text labels such as CPU, RAM, FAN) or **Off**
 
 **The popup** has two views. **Sensors** shows CPU, memory (used/total),
 network, disk, both fans, the fan profile, NVIDIA temperature, power and load,
-battery and charge limit, and an **Open Nexus Crate** button. **Settings** has
+battery, charge limit and battery saver status, and an **Open Nexus Crate** button. **Settings** has
 the icon style, the text size (Auto, Small, Medium, Large, Extra large), the refresh interval
 (0.5 to 5 s, default 1 s), the network interface (default: every physical
 interface; loopback and virtual ones are left out), and the panel switches.
@@ -67,9 +109,11 @@ Settings are saved per user with cosmic-config, in
 `~/.config/cosmic/io.github.sibunzana_ctrl.NexusCrate.Applet/`.
 
 It is read-only: it reads sysfs, hwmon and `/proc`, needs no root, and changes
-nothing. It never wakes a sleeping NVIDIA GPU: `nvidia-smi` runs only when the
-GPU is already awake, at most every 3 seconds, and only while the popup is open
-or the GPU temperature item is shown.
+nothing. It never wakes a sleeping NVIDIA GPU, or keeps an awake one busy:
+`nvidia-smi` runs only when the GPU is already awake, at most every 3 seconds,
+and only while the GPU temperature item is shown, or while the popup is open
+on the charger. The main app reads NVIDIA stats only while its window is in
+front, and on battery only if you switch that on in its Sensors section.
 
 **Add it to the panel:** COSMIC Settings > Desktop > Panel > Applets >
 **Add applet** > **Nexus Crate Sensors**, then drag it where you want it.
@@ -105,6 +149,11 @@ reads each value back to confirm it. Your settings are saved in
 The polkit policy lets the active local session run the helper without a
 password. Remote and inactive sessions must give an admin password.
 
+Battery saver runs the same helper from `nexus-crate-power.service`, which a
+udev rule starts whenever the charger is plugged in or out, and which also
+runs at boot and after resume. The 60 Hz setting is changed in your own
+session by a small user service, `nexus-crate-session`, without root.
+
 ## Requirements
 
 - An ASUS laptop using the `asus-nb-wmi` kernel driver
@@ -128,8 +177,10 @@ Then start **Nexus Crate** from your app launcher, or run `nexus-crate`.
 
 ```sh
 sudo ./uninstall.sh           # keeps your saved settings
-sudo ./uninstall.sh --purge   # also deletes /etc/nexus-crate and your applet settings
+sudo ./uninstall.sh --purge   # also deletes /etc/nexus-crate and your applet, window and display settings
 ```
+
+If battery saver is active, `uninstall.sh` puts the saved settings back first.
 
 Remove **Nexus Crate Sensors** from your panel first (COSMIC Settings > Desktop >
 Panel > Applets), or the panel keeps an empty slot for it.
