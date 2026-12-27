@@ -58,10 +58,12 @@ If you change the fan profile or keyboard light yourself while on battery,
 your choice is kept, also after you plug in. The app shows "Already on all the
 time on this laptop" for settings your system already uses on the charger.
 
-**What it saves:** on the test laptop (below), idle draw on battery went from
-about 16 W to about 9 W. Most of that comes from the NVIDIA card staying
-asleep, which saves about 5 to 6 W: Nexus Crate never wakes it. At idle,
-none of the settings above saved a measurable amount on its own. Silent
+**What it saves:** on the test laptop (below), keeping the NVIDIA card asleep
+is the biggest saving: about 10 W with it asleep against about 15 W awake, on
+battery at idle. Nexus Crate never wakes it. Total idle draw also fell over
+the test from 16 W to 9 W, but part of that drift isn't explained. At idle,
+no single setting above saved a measurable amount on its own, and the CPU
+energy preference read slightly worse. Silent
 lowers the CPU power limits (from 80/105 W to 35/65 W on the test laptop), so
 it may save power under load, but that hasn't been measured.
 
